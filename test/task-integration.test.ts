@@ -186,20 +186,44 @@ test("capture failure preserves dirty tracked/untracked files and never resets",
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
-test("apply failure after capture restores a clean base, preserves patch, and blocks as integration-failed", () => {
+test("apply failure after capture preserves the current Git state and blocks as integration-failed", () => {
   const f = fixture("epic-apply-fail");
   try {
     const state = awaitingRun(f);
     devChanges(f);
+    const calls: Array<{ args: string[]; env?: NodeJS.ProcessEnv }> = [];
     assert.throws(() => integrateCompletedDevRun(f.context, state, deps({
+      calls,
       beforeStep: (step) => { if (step.startsWith("git apply --check")) throw new Error("apply injected failure"); },
     })), /apply injected failure/);
     const persisted = readPaneRunState(f.context);
     assert.equal(persisted?.status, "integration-failed");
     assert.equal(fs.existsSync(persisted!.patchPath!), true);
+    assert.equal(fs.existsSync(path.join(state.artifactDir, "capture.json")), true);
     assert.equal(gitText(f.worktree, "rev-parse", "HEAD"), state.baseCommit);
     assert.equal(gitText(f.worktree, "status", "--porcelain=v1", "--untracked-files=all", "--", ".", ":(exclude).pi-subagents", ":(exclude).pi-subagents/**"), "");
-    assert.equal(fs.existsSync(path.join(f.worktree, "new.txt")), false);
+    assert.equal(calls.filter((call) => call.args[0] === "reset").length, 1, "failure path must not perform a second cleanup reset");
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("commit failure after indexed apply preserves staged and working state for human inspection", () => {
+  const f = fixture("epic-commit-fail");
+  try {
+    const state = awaitingRun(f);
+    devChanges(f);
+    const calls: Array<{ args: string[]; env?: NodeJS.ProcessEnv }> = [];
+    assert.throws(() => integrateCompletedDevRun(f.context, state, deps({
+      calls,
+      beforeStep: (step) => { if (step.startsWith("git commit -m")) throw new Error("commit injected failure"); },
+    })), /commit injected failure/);
+    const persisted = readPaneRunState(f.context);
+    assert.equal(persisted?.status, "integration-failed");
+    assert.equal(fs.existsSync(persisted!.patchPath!), true);
+    assert.equal(fs.existsSync(path.join(state.artifactDir, "capture.json")), true);
+    assert.equal(gitText(f.worktree, "rev-parse", "HEAD"), state.baseCommit);
+    assert.deepEqual(gitText(f.worktree, "diff", "--cached", "--name-only").split("\n").sort(), ["binary.bin", "new.txt", "tracked.txt"]);
+    assert.equal(fs.readFileSync(path.join(f.worktree, "new.txt"), "utf8"), "untracked\n");
+    assert.equal(calls.filter((call) => call.args[0] === "reset").length, 1, "only the planned pre-apply baseline restore is allowed");
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 

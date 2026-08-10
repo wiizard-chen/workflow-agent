@@ -294,13 +294,6 @@ export function integrateCompletedDevRun(
     fs.rmSync(tempIndex, { force: true });
     const message = error instanceof Error ? error.message : String(error);
     if (captured) {
-      try {
-        if (!commitSha) restoreCapturedBaseline(deps, context, state, untracked);
-      } catch (cleanupError) {
-        const combined = `${message}; cleanup failed:${(cleanupError as Error).message}`;
-        currentState = updatePaneRunState(context, currentState, { status: "partial-cleanup", patchPath, error: combined });
-        throw new Error(combined);
-      }
       currentState = updatePaneRunState(context, currentState, {
         status: "integration-failed", patchPath, ...(commitSha ? { commitSha } : {}), error: message,
       });

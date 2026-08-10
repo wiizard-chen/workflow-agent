@@ -40,10 +40,11 @@ The execution rules are:
    git commit -m "wf task <taskId> (run=<runId>)"
    ```
 
-7. The integration manifest binds epic, task, dev run, baseline, patch path/hash, changed paths, dev result path/hash, commit, and commit message. The task is then reopened as ready for `pi-workflow.reviewer`.
-8. `review` emits one structured foreground reviewer request bound to that exact manifest and commit. A post-review integrity gate rechecks HEAD, index/worktree, manifest, patch, and dev-result hashes before any Beads close. Only `verdict=pass` closes the task; fail reassigns it to dev without automatically starting another run.
-9. No command automatically starts the next task, resumes a run, retries a role, fans out, or uses managed task worktrees.
-10. `status` exposes the latest external run state and response receipt. `close` checks the run registry before the public pane idle gate; `running`, `paused`, `awaiting-integration`, `partial-cleanup`, and `integration-failed` all block close.
+7. If capture itself fails, workflow does not reset or clean the dev workspace and records `partial-cleanup`. Once capture is durable, any apply/check/commit failure records `integration-failed` while preserving the patch/capture manifest **and the exact current real index/worktree state** for human inspection; it never performs a second failure-path reset/clean or automatic retry.
+8. The integration manifest binds epic, task, dev run, baseline, patch path/hash, changed paths, dev result path/hash, commit, and commit message. The task is then reopened as ready for `pi-workflow.reviewer`.
+9. `review` emits one structured foreground reviewer request bound to that exact manifest and commit. A post-review integrity gate rechecks HEAD, index/worktree, manifest, patch, and dev-result hashes before any Beads close. Only `verdict=pass` closes the task; fail reassigns it to dev without automatically starting another run.
+10. No command automatically starts the next task, resumes a run, retries a role, fans out, or uses managed task worktrees.
+11. `status` exposes the latest external run state and response receipt. `close` checks the run registry before the public pane idle gate; `running`, `paused`, `awaiting-integration`, `partial-cleanup`, and `integration-failed` all block close.
 
 ## Durable artifact layout
 
