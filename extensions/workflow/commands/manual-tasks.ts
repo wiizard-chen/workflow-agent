@@ -12,6 +12,7 @@ import {
 } from "../pane-execution.ts";
 import { loadDelegationApi, loadProjectPanesApi, type DelegationPublicApi, type ProjectPanesApi } from "../project-pane-api.ts";
 import { CONFIG, suggestedVerifyCommandRisk, workflowAgentConfig } from "../runtime.ts";
+import { integrateCompletedDevRun, type IntegrationManifest, type TaskIntegrationResult } from "../task-integration.ts";
 
 export const V2_REVIEW_CONTRACT_MARKER = "PI_WORKFLOW_V2_PANE_REVIEW_STRUCTURED_V1";
 
@@ -22,19 +23,6 @@ interface EventBusLike {
 
 interface CommandResult { status: number; stdout: string; stderr: string }
 interface RoleConfig { model: string; effort: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" }
-
-export interface IntegrationManifest {
-  schemaVersion: 1;
-  epicId: string;
-  taskId: string;
-  devRunId: string;
-  baseCommit: string;
-  commitSha: string;
-  patchPath: string;
-  patchSha256: string;
-  files: string[];
-  integratedAt: string;
-}
 
 export interface ManualTaskCommandDeps {
   events: EventBusLike;
@@ -52,6 +40,7 @@ export interface ManualTaskCommandDeps {
   verifyCommand(): string;
   run(command: string, args: string[]): CommandResult;
   id(): string;
+  integrate(context: PaneExecutionContext, state: PaneRunState): TaskIntegrationResult;
 }
 
 export interface ManualTaskCommandResult {
@@ -90,6 +79,10 @@ const defaultBaseDeps = {
     return { status: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.error?.message ?? result.stderr ?? "" };
   },
   id: () => randomUUID(),
+  integrate: (context: PaneExecutionContext, state: PaneRunState) => integrateCompletedDevRun(context, state, {
+    comment: (repo, taskId, text) => bd.comment(repo, taskId, text),
+    assignReviewer: (repo, taskId) => bd.update(repo, taskId, { status: "open", assignee: "pi-workflow.reviewer" }),
+  }),
 };
 
 function depsWith(events: EventBusLike, overrides: Partial<ManualTaskCommandDeps>): ManualTaskCommandDeps {
@@ -353,10 +346,22 @@ export async function cmdPaneNext(
       return failed;
     }
     state = updatePaneRunState(context, state, { status: "awaiting-integration", childRunId: receipt.response.runId });
-    deps.comment(context.repositoryRoot, taskId, `wf dev run ${runId} completed without commit; awaiting task-scoped patch integration. childRunId=${receipt.response.runId}; artifact=${artifactDir}`);
+    let integration: TaskIntegrationResult;
+    try {
+      integration = deps.integrate(context, state);
+      state = integration.state;
+    } catch (error) {
+      const persisted = readPaneRunState(context);
+      if (persisted?.runId === state.runId) state = persisted;
+      deps.comment(context.repositoryRoot, taskId, `wf integration failed run=${runId} status=${state.status}: ${(error as Error).message}. artifact=${artifactDir}`);
+      const failed = failResult("dev", error, context, taskId, runId);
+      failed.status = state.status;
+      ctx.ui.notify(failed.summary, "error");
+      return failed;
+    }
     const result: ManualTaskCommandResult = {
       ok: true, kind: "dev", epicId: context.epicId, taskId, runId, childRunId: receipt.response.runId,
-      status: state.status, summary: `✓ dev ${taskId} run=${runId} child=${receipt.response.runId} completed; awaiting integration`,
+      status: state.status, summary: `✓ dev ${taskId} run=${runId} integrated commit=${integration.manifest.commitSha}; ready for explicit /wf review`,
     };
     ctx.ui.notify(result.summary, "info");
     return result;
@@ -382,7 +387,10 @@ function loadIntegrationManifest(context: PaneExecutionContext, taskId: string, 
   if (manifest.schemaVersion !== 1 || manifest.epicId !== context.epicId || manifest.taskId !== taskId
     || manifest.devRunId !== prior.runId || manifest.baseCommit !== prior.baseCommit || manifest.commitSha !== prior.commitSha
     || manifest.patchPath !== prior.patchPath || typeof manifest.patchSha256 !== "string" || !/^[0-9a-f]{64}$/.test(manifest.patchSha256)
-    || !Array.isArray(manifest.files) || manifest.files.some((file) => typeof file !== "string") || typeof manifest.integratedAt !== "string") {
+    || !Array.isArray(manifest.files) || manifest.files.some((file) => typeof file !== "string") || typeof manifest.integratedAt !== "string"
+    || manifest.commitMessage !== `wf task ${taskId} (run=${prior.runId})`
+    || manifest.devResultPath !== path.join(prior.artifactDir, "result.json")
+    || typeof manifest.devResultSha256 !== "string" || !/^[0-9a-f]{64}$/.test(manifest.devResultSha256)) {
     throw new Error(`${taskId} integration manifest provenance mismatch:${manifestPath}`);
   }
   return { manifest: manifest as IntegrationManifest, path: manifestPath };
@@ -396,6 +404,7 @@ function assertIntegrationArtifacts(manifest: IntegrationManifest, manifestPath:
   const text = fs.readFileSync(manifestPath, "utf8");
   if (expectedManifestText !== undefined && text !== expectedManifestText) throw new Error(`review 修改了 integration manifest:${manifestPath}`);
   if (sha256File(manifest.patchPath) !== manifest.patchSha256) throw new Error(`integration patch sha256 mismatch:${manifest.patchPath}`);
+  if (sha256File(manifest.devResultPath) !== manifest.devResultSha256) throw new Error(`integration dev result sha256 mismatch:${manifest.devResultPath}`);
   return text;
 }
 

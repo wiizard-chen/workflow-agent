@@ -103,10 +103,25 @@ function baseOverrides(input: {
       : { model: "provider/reviewer", effort: "xhigh" },
     verifyCommand: () => "npm test",
     id: (() => { let value = 0; return () => `00000000-0000-4000-8000-${String(++value).padStart(12, "0")}`; })(),
+    integrate: (context, state) => {
+      const patchPath = path.join(state.artifactDir, "task.patch");
+      fs.writeFileSync(patchPath, "fixture patch\n");
+      const commitSha = "c".repeat(40);
+      const manifest = {
+        schemaVersion: 1 as const, epicId: context.epicId, taskId: state.taskId, devRunId: state.runId,
+        baseCommit: state.baseCommit, commitSha, patchPath,
+        patchSha256: createHash("sha256").update(fs.readFileSync(patchPath)).digest("hex"), files: ["file.txt"],
+        integratedAt: "2026-01-01T00:00:00Z", commitMessage: `wf task ${state.taskId} (run=${state.runId})`,
+        devResultPath: path.join(state.artifactDir, "result.json"), devResultSha256: "d".repeat(64),
+      };
+      fs.writeFileSync(path.join(state.artifactDir, "integration.json"), JSON.stringify(manifest));
+      input.comments?.push(`wf integration commit=${commitSha}`);
+      return { state: updatePaneRunState(context, state, { status: "completed", commitSha, patchPath }), manifest };
+    },
   };
 }
 
-test("/wf next validates, claims once, sends one structured foreground dev request and records awaiting-integration", async () => {
+test("/wf next validates, claims once, sends one structured foreground dev request and integrates before reviewer-ready", async () => {
   const f = fixture();
   try {
     const taskId = `${f.epicId}.1`;
@@ -128,7 +143,7 @@ test("/wf next validates, claims once, sends one structured foreground dev reque
     const ui = ctx(f.worktree.worktreePath);
     const result = await cmdPaneNext(ui.value, taskId, overrides.events!, overrides);
     assert.equal(result.ok, true);
-    assert.equal(result.status, "awaiting-integration");
+    assert.equal(result.status, "completed");
     assert.equal(calls.claim, 1);
     assert.equal(seen.length, 1);
     assert.equal(seen[0].agent, "pi-workflow.dev");
@@ -137,12 +152,12 @@ test("/wf next validates, claims once, sends one structured foreground dev reque
     assert.equal(seen[0].result.kind, "structured");
     assert.match(seen[0].task, /PI_WORKFLOW_V2_PANE_TASK_NO_COMMIT_V1/);
     const state = readPaneRunState(resolveCurrentEpicPane(f.worktree.worktreePath));
-    assert.equal(state?.status, "awaiting-integration");
+    assert.equal(state?.status, "completed");
     assert.equal(state?.childRunId, "child-1");
     assert.ok(fs.existsSync(path.join(state!.artifactDir, "request.json")));
     assert.ok(fs.existsSync(path.join(state!.artifactDir, "response.json")));
     assert.ok(fs.existsSync(path.join(state!.artifactDir, "usage.json")));
-    assert.match(comments[0], /awaiting task-scoped patch integration/);
+    assert.match(comments[0], /wf integration commit=/);
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
@@ -185,6 +200,7 @@ test("/wf next persists interrupted terminal receipts as recoverable partial-cle
       task, cwd: f.worktree.worktreePath,
       delegate: async (_events, _api, request) => {
         launches += 1;
+        fs.writeFileSync(path.join(f.worktree.worktreePath, "partial-from-interrupted-dev.txt"), "preserve me\n");
         return {
           started: { requestId: request.requestId, ownerRunId: request.ownerRunId, nodeId: request.nodeId }, updates: [],
           response: { requestId: request.requestId, ownerRunId: request.ownerRunId, nodeId: request.nodeId, status: "interrupted", runId: "child-interrupted", error: "human interrupt" },
@@ -198,6 +214,7 @@ test("/wf next persists interrupted terminal receipts as recoverable partial-cle
     assert.equal(state?.status, "partial-cleanup");
     assert.equal(state?.childRunId, "child-interrupted");
     assert.ok(fs.existsSync(path.join(state!.artifactDir, "response.json")));
+    assert.equal(fs.readFileSync(path.join(f.worktree.worktreePath, "partial-from-interrupted-dev.txt"), "utf8"), "preserve me\n");
     assert.match(state?.error ?? "", /status=interrupted/);
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
@@ -215,12 +232,16 @@ function prepareIntegrated(f: ReturnType<typeof fixture>, taskId: string) {
   const patchPath = path.join(artifactDir, "task.patch");
   fs.writeFileSync(patchPath, "patch\n");
   const patchSha256 = createHash("sha256").update(fs.readFileSync(patchPath)).digest("hex");
+  const devResultPath = path.join(artifactDir, "result.json");
+  fs.writeFileSync(devResultPath, JSON.stringify({ taskId }));
+  const devResultSha256 = createHash("sha256").update(fs.readFileSync(devResultPath)).digest("hex");
   let state = createPaneRunState(context, { runId: "dev-run", taskId, kind: "dev", agent: "pi-workflow.dev", baseCommit, artifactDir });
   writePaneRunState(context, state);
   state = updatePaneRunState(context, state, { status: "completed", commitSha, patchPath });
   fs.writeFileSync(path.join(artifactDir, "integration.json"), JSON.stringify({
     schemaVersion: 1, epicId: f.epicId, taskId, devRunId: state.runId, baseCommit, commitSha, patchPath,
     patchSha256, files: ["file.txt"], integratedAt: "2026-01-01T00:00:00Z",
+    commitMessage: `wf task ${taskId} (run=${state.runId})`, devResultPath, devResultSha256,
   }, null, 2));
   return { context, baseCommit, commitSha, patchPath };
 }
