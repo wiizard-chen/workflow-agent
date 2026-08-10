@@ -125,6 +125,82 @@ install_tools() {
     say "project-local pi-subagents exact pin 装好"
   fi
 
+  # --- pi-workflow itself (user package; required inside project panes) ---
+  # Remove every existing pi-workflow registration (including duplicate paths
+  # to this root), then install exactly one current source. Local path entries
+  # are identified from package.json; obvious npm/git identities are removed
+  # fail-closed too.
+  local stale_workflow_source=""
+  while IFS= read -r stale_workflow_source; do
+    [[ -n "$stale_workflow_source" ]] || continue
+    info "移除旧/重复 pi-workflow package:$stale_workflow_source"
+    pi remove "$stale_workflow_source" --approve || die "移除旧 pi-workflow package 失败"
+  done < <(PI_AGENT_HOME="$PI_AGENT_HOME" node <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const { fileURLToPath } = require("node:url");
+const agentHome = process.env.PI_AGENT_HOME;
+let settings;
+try { settings = JSON.parse(fs.readFileSync(path.join(agentHome, "settings.json"), "utf8")); }
+catch { process.exit(0); }
+for (const entry of Array.isArray(settings.packages) ? settings.packages : []) {
+  const source = typeof entry === "string" ? entry : entry && typeof entry === "object" && typeof entry.source === "string" ? entry.source : undefined;
+  if (!source) continue;
+  const scheme = source.match(/^[a-z][a-z0-9+.-]*:/i)?.[0].toLowerCase();
+  const remote = (!!scheme && scheme !== "file:") || /^[^/@\s]+@[^:\s]+:/.test(source);
+  if (remote) {
+    if (/workflow-agent|pi-workflow/.test(source)) console.log(source);
+    continue;
+  }
+  try {
+    const candidate = source.startsWith("file:") ? fileURLToPath(source) : path.resolve(agentHome, source);
+    const root = fs.realpathSync(candidate);
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+    if (manifest.name === "pi-workflow") console.log(source);
+  } catch {}
+}
+NODE
+)
+  info "注册唯一 pi-workflow user package:$PROJECT_ROOT"
+  pi install "$PROJECT_ROOT" --approve || die "pi install pi-workflow 失败"
+  local workflow_registered=""
+  workflow_registered="$(PI_AGENT_HOME="$PI_AGENT_HOME" EXPECTED_WORKFLOW_ROOT="$PROJECT_ROOT" node <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const { fileURLToPath } = require("node:url");
+const agentHome = process.env.PI_AGENT_HOME;
+const expected = fs.realpathSync(process.env.EXPECTED_WORKFLOW_ROOT);
+let settings;
+try { settings = JSON.parse(fs.readFileSync(path.join(agentHome, "settings.json"), "utf8")); }
+catch { process.exit(0); }
+const matches = [];
+let forbidden = false;
+for (const entry of Array.isArray(settings.packages) ? settings.packages : []) {
+  const objectForm = !!entry && typeof entry === "object" && !Array.isArray(entry);
+  const source = typeof entry === "string" ? entry : objectForm && typeof entry.source === "string" ? entry.source : undefined;
+  if (!source) continue;
+  const scheme = source.match(/^[a-z][a-z0-9+.-]*:/i)?.[0].toLowerCase();
+  const remote = (!!scheme && scheme !== "file:") || /^[^/@\s]+@[^:\s]+:/.test(source);
+  if (remote) {
+    if (/workflow-agent|pi-workflow/.test(source)) forbidden = true;
+    continue;
+  }
+  try {
+    const candidate = source.startsWith("file:") ? fileURLToPath(source) : path.resolve(agentHome, source);
+    const root = fs.realpathSync(candidate);
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+    if (manifest.name === "pi-workflow") {
+      if (objectForm) forbidden = true;
+      else matches.push(root);
+    }
+  } catch {}
+}
+if (!forbidden && matches.length === 1 && matches[0] === expected) process.stdout.write(matches[0]);
+NODE
+)"
+  [[ "$workflow_registered" == "$PROJECT_ROOT" ]] || die "pi-workflow user package provenance/去重验证失败"
+  say "pi-workflow user package 已唯一注册(project pane Trust 后自动加载 /wf)"
+
   # --- beads/bd (brew)---
   if have bd; then
     skip "bd 已装 $(bd --version 2>/dev/null || echo '?')"

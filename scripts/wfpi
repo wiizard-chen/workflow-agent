@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
-# wfpi — 一键启动 pi + workflow-agent 扩展(workflow.ts + cache.ts + pi-subagents)
+# wfpi — 一键启动已注册的 pi-workflow package + exact pi-subagents
 #
-# 在任意目录跑 `wfpi` 即可。它会:
-#   1. 定位 workflow-agent 的 extensions 目录(可用 WF_AGENT_HOME 环境变量覆盖)
-#   2. 加载 workflow.ts + cache.ts 扩展
-#   3. 在当前目录启动 pi(操作当前仓库)
-#   4. 透传所有额外参数给 pi(如 wfpi --print --model "..." "prompt")
+# setup.sh 将当前 workflow-agent root 注册为 user Pi package。wfpi 只做
+# provenance/version fail-closed 检查和环境绑定，不再通过 -e 重复注册扩展。
 #
 # 用法:
 #   wfpi                          # 交互式启动(在当前目录)
@@ -29,7 +26,6 @@ fi
 
 EXT_DIR="$AGENT_HOME/extensions"
 WORKFLOW_TS="$EXT_DIR/workflow.ts"
-CACHE_TS="$EXT_DIR/cache.ts"
 PI_SUBAGENTS_PIN="70a141cb32279659c2ea2682f6f0063b085cfa2d"
 PI_SUBAGENTS_SOURCE="git:github.com/wiizard-chen/pi-subagents@${PI_SUBAGENTS_PIN}"
 
@@ -40,31 +36,90 @@ if [[ ! -f "$WORKFLOW_TS" ]]; then
   exit 1
 fi
 
-# --- 启动 pi ---
-# Local-source mode is not an installed Pi package, so expose this package's
-# bundled agents explicitly to pi-subagents without copying them into the
-# target repository or the user's global agent directory.
-AGENTS_DIR="$AGENT_HOME/.pi/agents"
-if [[ ! -d "$AGENTS_DIR" ]]; then
-  echo "❌ 找不到 workflow agents:$AGENTS_DIR" >&2
+# setup.sh must register this source root as a user Pi package. That same
+# package autoload is what gives project-owned panes /wf commands after Trust.
+# Refuse an unregistered or stale path instead of falling back to duplicate -e
+# extension loads that would not propagate into the project pane.
+PI_AGENT_HOME="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+USER_SETTINGS="$PI_AGENT_HOME/settings.json"
+REGISTERED_WORKFLOW_ROOT="$(PI_AGENT_HOME="$PI_AGENT_HOME" EXPECTED_WORKFLOW_ROOT="$AGENT_HOME" node <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const { fileURLToPath } = require("node:url");
+const agentHome = process.env.PI_AGENT_HOME;
+const expected = fs.realpathSync(process.env.EXPECTED_WORKFLOW_ROOT);
+let settings;
+try { settings = JSON.parse(fs.readFileSync(path.join(agentHome, "settings.json"), "utf8")); }
+catch { process.exit(0); }
+const matches = [];
+let forbidden = false;
+for (const entry of Array.isArray(settings.packages) ? settings.packages : []) {
+  const objectForm = !!entry && typeof entry === "object" && !Array.isArray(entry);
+  const source = typeof entry === "string" ? entry : objectForm && typeof entry.source === "string" ? entry.source : undefined;
+  if (!source) continue;
+  const scheme = source.match(/^[a-z][a-z0-9+.-]*:/i)?.[0].toLowerCase();
+  const remote = (!!scheme && scheme !== "file:") || /^[^/@\s]+@[^:\s]+:/.test(source);
+  if (remote) {
+    if (/workflow-agent|pi-workflow/.test(source)) forbidden = true;
+    continue;
+  }
+  try {
+    const candidate = source.startsWith("file:") ? fileURLToPath(source) : path.resolve(agentHome, source);
+    const root = fs.realpathSync(candidate);
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+    if (manifest.name === "pi-workflow") {
+      if (objectForm) forbidden = true;
+      else matches.push(root);
+    }
+  } catch {}
+}
+if (!forbidden && matches.length === 1 && matches[0] === expected) process.stdout.write(matches[0]);
+NODE
+)"
+if [[ "$REGISTERED_WORKFLOW_ROOT" != "$(cd "$AGENT_HOME" && pwd -P)" ]]; then
+  echo "❌ 当前 pi-workflow source 尚未注册为 user Pi package:$AGENT_HOME" >&2
+  echo "   运行 bash $AGENT_HOME/scripts/setup.sh 后重试。" >&2
   exit 1
 fi
-if [[ -n "${PI_SUBAGENT_EXTRA_AGENT_DIRS:-}" ]]; then
-  export PI_SUBAGENT_EXTRA_AGENT_DIRS="$AGENTS_DIR:$PI_SUBAGENT_EXTRA_AGENT_DIRS"
-else
-  export PI_SUBAGENT_EXTRA_AGENT_DIRS="$AGENTS_DIR"
+TARGET_CWD="$(pwd)"
+TARGET_SETTINGS="$TARGET_CWD/.pi/settings.json"
+TARGET_WORKFLOW_CONFLICT="$(TARGET_SETTINGS="$TARGET_SETTINGS" node <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const { fileURLToPath } = require("node:url");
+const settingsPath = process.env.TARGET_SETTINGS;
+let settings;
+try { settings = JSON.parse(fs.readFileSync(settingsPath, "utf8")); }
+catch { process.exit(0); }
+const base = path.dirname(settingsPath);
+for (const entry of Array.isArray(settings.packages) ? settings.packages : []) {
+  const source = typeof entry === "string" ? entry : entry && typeof entry === "object" && typeof entry.source === "string" ? entry.source : undefined;
+  if (!source) continue;
+  const scheme = source.match(/^[a-z][a-z0-9+.-]*:/i)?.[0].toLowerCase();
+  const remote = (!!scheme && scheme !== "file:") || /^[^/@\s]+@[^:\s]+:/.test(source);
+  if (remote) {
+    if (/workflow-agent|pi-workflow/.test(source)) { process.stdout.write(source); break; }
+    continue;
+  }
+  try {
+    const candidate = source.startsWith("file:") ? fileURLToPath(source) : path.resolve(base, source);
+    const root = fs.realpathSync(candidate);
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+    if (manifest.name === "pi-workflow") { process.stdout.write(source); break; }
+  } catch {}
+}
+NODE
+)"
+if [[ -n "$TARGET_WORKFLOW_CONFLICT" ]]; then
+  echo "❌ target project settings 不得重复注册 pi-workflow:$TARGET_WORKFLOW_CONFLICT" >&2
+  echo "   删除 target .pi/settings.json 中的该 package；统一使用 user package $AGENT_HOME。" >&2
+  exit 1
 fi
 
-# E17 depends on one exact pi-subagents fork commit. Prefer a checkout that Pi
-# will already autoload from target/user settings; only use explicit -e for a
-# source checkout that is not registered. This prevents duplicate tool
-# registration when the same exact package exists in two physical clones.
-PI_AGENT_HOME="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
-TARGET_SETTINGS="$PWD/.pi/settings.json"
-USER_SETTINGS="$PI_AGENT_HOME/settings.json"
-TARGET_PI_SUBAGENTS_ROOT="$PWD/.pi/git/github.com/wiizard-chen/pi-subagents"
+# No PI_SUBAGENT_EXTRA_AGENT_DIRS injection: agents come from the registered
+# pi-workflow package, so the main session and project pane resolve identically.
+TARGET_PI_SUBAGENTS_ROOT="$TARGET_CWD/.pi/git/github.com/wiizard-chen/pi-subagents"
 GLOBAL_PI_SUBAGENTS_ROOT="$PI_AGENT_HOME/git/github.com/wiizard-chen/pi-subagents"
-SOURCE_PI_SUBAGENTS_ROOT="$AGENT_HOME/.pi/git/github.com/wiizard-chen/pi-subagents"
 for settings in "$TARGET_SETTINGS" "$USER_SETTINGS"; do
   [[ -f "$settings" ]] || continue
   bad_lines="$(grep 'pi-subagents' "$settings" 2>/dev/null | grep -vF "$PI_SUBAGENTS_SOURCE" || true)"
@@ -76,7 +131,6 @@ for settings in "$TARGET_SETTINGS" "$USER_SETTINGS"; do
 done
 
 PI_SUBAGENTS_ROOT=""
-PI_SUBAGENTS_EXPLICIT=0
 TARGET_REGISTERED=0
 USER_REGISTERED=0
 [[ -f "$TARGET_SETTINGS" ]] && grep -qF "$PI_SUBAGENTS_SOURCE" "$TARGET_SETTINGS" && TARGET_REGISTERED=1
@@ -88,21 +142,15 @@ if [[ "$TARGET_REGISTERED" == 1 && "$TARGET_HEAD" != "$PI_SUBAGENTS_PIN" ]]; the
   echo "   在目标 repo 运行 pi install '$PI_SUBAGENTS_SOURCE' -l --approve。" >&2
   exit 1
 fi
-if [[ "$USER_REGISTERED" == 1 && "$GLOBAL_HEAD" != "$PI_SUBAGENTS_PIN" ]]; then
-  echo "❌ user settings 已声明 exact pi-subagents，但 checkout 缺失或漂移:${GLOBAL_HEAD:-missing}" >&2
+if [[ "$USER_REGISTERED" != 1 || "$GLOBAL_HEAD" != "$PI_SUBAGENTS_PIN" ]]; then
+  echo "❌ project pane 需要 user-scope exact pi-subagents；当前:${GLOBAL_HEAD:-missing}" >&2
   echo "   运行 bash $AGENT_HOME/scripts/setup.sh 修复后重试。" >&2
   exit 1
 fi
 if [[ "$TARGET_REGISTERED" == 1 ]]; then
   PI_SUBAGENTS_ROOT="$TARGET_PI_SUBAGENTS_ROOT"
-elif [[ "$USER_REGISTERED" == 1 ]]; then
+else
   PI_SUBAGENTS_ROOT="$GLOBAL_PI_SUBAGENTS_ROOT"
-elif [[ "$(git -C "$SOURCE_PI_SUBAGENTS_ROOT" rev-parse HEAD 2>/dev/null || true)" == "$PI_SUBAGENTS_PIN" ]]; then
-  PI_SUBAGENTS_ROOT="$SOURCE_PI_SUBAGENTS_ROOT"
-  PI_SUBAGENTS_EXPLICIT=1
-elif [[ "$(git -C "$GLOBAL_PI_SUBAGENTS_ROOT" rev-parse HEAD 2>/dev/null || true)" == "$PI_SUBAGENTS_PIN" ]]; then
-  PI_SUBAGENTS_ROOT="$GLOBAL_PI_SUBAGENTS_ROOT"
-  PI_SUBAGENTS_EXPLICIT=1
 fi
 if [[ -z "$PI_SUBAGENTS_ROOT" || ! -f "$PI_SUBAGENTS_ROOT/index.ts" ]]; then
   echo "❌ 缺少 exact pi-subagents checkout:$PI_SUBAGENTS_SOURCE" >&2
@@ -134,9 +182,7 @@ if [[ -z "$PI_RUNTIME_VERSION" ]]; then
 fi
 export WF_PI_RUNTIME_VERSION="$PI_RUNTIME_VERSION"
 
-# cwd 保持当前目录(让 workflow 操作当前仓库)。
-if [[ "$PI_SUBAGENTS_EXPLICIT" == 1 ]]; then
-  exec "$PI_EXECUTABLE" -e "$PI_SUBAGENTS_ROOT/index.ts" -e "$WORKFLOW_TS" -e "$CACHE_TS" "$@"
-else
-  exec "$PI_EXECUTABLE" -e "$WORKFLOW_TS" -e "$CACHE_TS" "$@"
-fi
+# cwd 保持当前目录(让 workflow 操作当前仓库)。Both workflow and
+# pi-subagents load once through normal package autoload, including in child
+# project panes after the user completes Pi Trust.
+exec "$PI_EXECUTABLE" "$@"

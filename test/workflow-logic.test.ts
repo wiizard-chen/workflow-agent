@@ -24,6 +24,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   claim,
   close,
@@ -887,7 +888,8 @@ console.log("\nregression guards — P0/P1 fixes stay wired:");
 
   const wfpiSource = fs.readFileSync(new URL("../scripts/wfpi", import.meta.url), "utf8");
   const setupSource = fs.readFileSync(new URL("../scripts/setup.sh", import.meta.url), "utf8");
-  check("wfpi binds the actual tool and public APIs to one exact pi-subagents checkout", wfpiSource.includes(PINNED_PI_SUBAGENTS_COMMIT) && /WF_PI_SUBAGENTS_ROOT/.test(wfpiSource) && /PI_SUBAGENTS_EXPLICIT/.test(wfpiSource) && /TARGET_PI_SUBAGENTS_ROOT/.test(wfpiSource));
+  check("wfpi binds the actual tool and public APIs to one exact pi-subagents checkout", wfpiSource.includes(PINNED_PI_SUBAGENTS_COMMIT) && /WF_PI_SUBAGENTS_ROOT/.test(wfpiSource) && /TARGET_PI_SUBAGENTS_ROOT/.test(wfpiSource));
+  check("wfpi requires registered pi-workflow package autoload instead of duplicate -e", /尚未注册为 user Pi package/.test(wfpiSource) && !/-e "\$WORKFLOW_TS"/.test(wfpiSource));
   check("wfpi rejects non-exact pi-subagents settings", /pi-subagents/.test(wfpiSource) && /非 exact pi-subagents source/.test(wfpiSource));
   const staleHome = fs.mkdtempSync(path.join(os.tmpdir(), "wfpi-stale-package-"));
   try {
@@ -895,24 +897,58 @@ console.log("\nregression guards — P0/P1 fixes stay wired:");
     const target = path.join(staleHome, "target");
     fs.mkdirSync(staleAgent, { recursive: true });
     fs.mkdirSync(target, { recursive: true });
-    fs.writeFileSync(path.join(staleAgent, "settings.json"), JSON.stringify({ packages: [PINNED_PI_SUBAGENTS_SOURCE] }));
+    const workflowSource = path.relative(staleAgent, process.cwd());
+    fs.writeFileSync(path.join(staleAgent, "settings.json"), JSON.stringify({ packages: [PINNED_PI_SUBAGENTS_SOURCE, workflowSource] }));
     const result = spawnSync("bash", [path.join(process.cwd(), "scripts", "wfpi")], {
       cwd: target,
       encoding: "utf8",
       env: {
         ...process.env,
         HOME: staleHome,
+        PWD: target,
         PI_CODING_AGENT_DIR: staleAgent,
         WF_AGENT_HOME: process.cwd(),
         WF_PI_EXECUTABLE: "/usr/bin/true",
       },
     });
-    check("wfpi fails before Pi when configured exact checkout is missing", result.status !== 0 && /user settings.*checkout 缺失或漂移/.test(result.stderr), result.stderr);
+    check("wfpi fails before Pi when configured exact checkout is missing", result.status !== 0 && /project pane 需要 user-scope exact pi-subagents/.test(result.stderr), result.stderr);
   } finally {
     fs.rmSync(staleHome, { recursive: true, force: true });
   }
+  const conflictHome = fs.mkdtempSync(path.join(os.tmpdir(), "wfpi-target-workflow-conflict-"));
+  try {
+    const agent = path.join(conflictHome, "agent");
+    const target = path.join(conflictHome, "target");
+    fs.mkdirSync(agent, { recursive: true });
+    fs.mkdirSync(path.join(target, ".pi"), { recursive: true });
+    fs.writeFileSync(path.join(agent, "settings.json"), JSON.stringify({ packages: [path.relative(agent, process.cwd())] }));
+    fs.writeFileSync(path.join(target, ".pi", "settings.json"), JSON.stringify({ packages: [{ source: pathToFileURL(process.cwd()).href }] }));
+    const result = spawnSync("bash", [path.join(process.cwd(), "scripts", "wfpi")], {
+      cwd: target, encoding: "utf8",
+      env: { ...process.env, HOME: conflictHome, PWD: target, PI_CODING_AGENT_DIR: agent, WF_AGENT_HOME: process.cwd(), WF_PI_EXECUTABLE: "/usr/bin/true" },
+    });
+    check("wfpi rejects object/file-form target pi-workflow package duplicates", result.status !== 0 && /target project settings 不得重复注册 pi-workflow/.test(result.stderr), result.stderr);
+  } finally {
+    fs.rmSync(conflictHome, { recursive: true, force: true });
+  }
+  const filteredHome = fs.mkdtempSync(path.join(os.tmpdir(), "wfpi-filtered-workflow-package-"));
+  try {
+    const agent = path.join(filteredHome, "agent");
+    const target = path.join(filteredHome, "target");
+    fs.mkdirSync(agent, { recursive: true });
+    fs.mkdirSync(target, { recursive: true });
+    fs.writeFileSync(path.join(agent, "settings.json"), JSON.stringify({ packages: [{ source: pathToFileURL(process.cwd()).href, extensions: [] }] }));
+    const result = spawnSync("bash", [path.join(process.cwd(), "scripts", "wfpi")], {
+      cwd: target, encoding: "utf8",
+      env: { ...process.env, HOME: filteredHome, PWD: target, PI_CODING_AGENT_DIR: agent, WF_AGENT_HOME: process.cwd(), WF_PI_EXECUTABLE: "/usr/bin/true" },
+    });
+    check("wfpi rejects filtered object-form user pi-workflow registrations", result.status !== 0 && /尚未注册为 user Pi package/.test(result.stderr), result.stderr);
+  } finally {
+    fs.rmSync(filteredHome, { recursive: true, force: true });
+  }
   check("setup migrates global pi-subagents from npm to the exact Git source", setupSource.includes(PINNED_PI_SUBAGENTS_COMMIT) && /pi remove npm:pi-subagents/.test(setupSource) && /pi install "\$PI_SUBAGENTS_SOURCE"/.test(setupSource));
   check("setup materializes the repository-local exact checkout", /pi install "\$PI_SUBAGENTS_SOURCE" -l --approve/.test(setupSource));
+  check("setup registers pi-workflow as a user package for project panes", /pi install "\$PROJECT_ROOT" --approve/.test(setupSource) && /project pane Trust 后自动加载/.test(setupSource));
   check("setup refreshes an existing managed wfpi alias to the current project", /更新既有 wfpi managed block/.test(setupSource) && /WF_SETUP_PROJECT_ROOT/.test(setupSource));
   check("setup no longer installs floating npm pi-subagents", !/pi install npm:pi-subagents/.test(setupSource));
 
@@ -921,7 +957,7 @@ console.log("\nregression guards — P0/P1 fixes stay wired:");
   const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   check("package exposes bundled pi-subagents agents", pkg.pi?.subagents?.agents?.includes("./.pi/agents"), JSON.stringify(pkg.pi));
   const wfpi = fs.readFileSync(new URL("../scripts/wfpi", import.meta.url), "utf8");
-  check("wfpi exposes bundled agents in local-source mode", /PI_SUBAGENT_EXTRA_AGENT_DIRS/.test(wfpi));
+  check("wfpi relies on package agent discovery without duplicate extra dirs", !/export PI_SUBAGENT_EXTRA_AGENT_DIRS/.test(wfpi));
   const providerSource = fs.readFileSync(new URL("../extensions/providers.ts", import.meta.url), "utf8");
   const finalReviewerAgent = fs.readFileSync(new URL("../.pi/agents/final-reviewer.md", import.meta.url), "utf8");
   const prdWriterAgent = fs.readFileSync(new URL("../.pi/agents/prd-writer.md", import.meta.url), "utf8");
