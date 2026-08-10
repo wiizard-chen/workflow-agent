@@ -13,7 +13,7 @@ Date: 2026-08-10
 | pi-subagents exact commit | `70a141cb32279659c2ea2682f6f0063b085cfa2d` |
 | Public API | `pi-subagents/project-panes`, `PROJECT_PANES_API_VERSION = 1` |
 | Upstream PR | <https://github.com/nicobailon/pi-subagents/pull/949> |
-| workflow implementation branch | `wf/e17-visible-project-panes` |
+| workflow implementation branch | `wf/e17-visible-project-panes` (through `2e442c3ac034f76e512809de469264e93ddd5c4d`) |
 
 Any Pi, Herdr, fork commit, or public API version change invalidates this receipt and requires SPIKE-3-style revalidation before `/wf build`, `/wf status`, or `/wf close` may proceed. Production commands enforce these versions fail-closed.
 
@@ -27,7 +27,7 @@ The project and user installations were migrated from floating `npm:pi-subagents
 git:github.com/wiizard-chen/pi-subagents@70a141cb32279659c2ea2682f6f0063b085cfa2d
 ```
 
-`scripts/wfpi` uses Pi package autoload when target/user settings declare that source, explicitly loads a source checkout only when no settings scope declares it, and fails closed if any declared checkout is missing, stale, or non-exact.
+`scripts/wfpi` uses Pi package autoload when target/user settings declare that source, explicitly loads a source checkout only when no settings scope declares it, and fails closed if any declared checkout is missing, stale, or non-exact. `scripts/setup.sh` also refreshes an existing managed `WF_AGENT_HOME` block instead of silently leaving `wfpi` pointed at an older checkout.
 
 ## Reproducible runtime smoke
 
