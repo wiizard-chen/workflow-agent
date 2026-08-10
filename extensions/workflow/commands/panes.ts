@@ -113,7 +113,12 @@ function requireEpic(deps: PaneCommandDeps, repo: string, epicId: string, allowC
 
 function readyForEpic(deps: PaneCommandDeps, repo: string, epicId: string): bd.BdIssue[] {
   const childIds = new Set(deps.children(repo, epicId).filter((issue) => issue.issue_type === "task").map((issue) => issue.id));
-  return deps.readyTasks(repo).filter((issue) => childIds.has(issue.id));
+  const tasks = deps.readyTasks(repo).filter((issue) => childIds.has(issue.id));
+  const invalid = tasks.filter((task) => !task.assignee?.trim() || !CANONICAL_ASSIGNEES.has(task.assignee.trim()));
+  if (invalid.length) {
+    throw new Error(`ready task assignee 必须是 canonical pi-workflow role:${invalid.map((task) => `${task.id}=${task.assignee?.trim() || "unassigned"}`).join(",")}`);
+  }
+  return tasks;
 }
 
 function readyLines(tasks: bd.BdIssue[]): string[] {
@@ -128,6 +133,18 @@ function readyLines(tasks: bd.BdIssue[]): string[] {
 function publicError(result: any): string {
   if (result?.error) return `${result.error.code}: ${result.error.message}`;
   return "unknown project-pane API error";
+}
+
+function assertPaneIdentity(data: any, worktreePath: string, expectedPaneId?: string): string {
+  const canonicalRoot = fs.realpathSync(worktreePath);
+  const paneIds = [expectedPaneId, data?.binding?.paneId, data?.runtime?.paneId].filter(Boolean);
+  if (data?.projectRoot !== canonicalRoot || data?.binding?.projectRoot !== canonicalRoot) {
+    throw new Error(`project pane root identity mismatch:expected=${canonicalRoot},api=${data?.projectRoot ?? "missing"},binding=${data?.binding?.projectRoot ?? "missing"}`);
+  }
+  if (paneIds.length === 0 || new Set(paneIds).size !== 1) {
+    throw new Error(`project pane id identity mismatch:${paneIds.join(",") || "missing"}`);
+  }
+  return paneIds[0];
 }
 
 async function statusPostcondition(api: PaneApi, cwd: string, deps: PaneCommandDeps): Promise<any> {
@@ -160,9 +177,11 @@ export async function cmdPaneBuild(ctx: ExtensionCommandContext, args: string, o
   const results: EpicPaneCommandResult[] = [];
   for (const epicId of epicIds) {
     try {
-      const epic = requireEpic(deps, ctx.cwd, epicId, false);
-      const tasks = readyForEpic(deps, ctx.cwd, epicId);
-      const worktree = deps.ensureWorktree(ctx.cwd, epicId);
+      const layout = deps.resolveLayout(ctx.cwd, epicId);
+      const repositoryRoot = layout.repositoryRoot;
+      const epic = requireEpic(deps, repositoryRoot, epicId, false);
+      const tasks = readyForEpic(deps, repositoryRoot, epicId);
+      const worktree = deps.ensureWorktree(repositoryRoot, epicId);
       const opened = await api.openProjectPane({ cwd: worktree.worktreePath, focus: true });
       if (!opened?.ok) throw new Error(publicError(opened));
       const openedHerdrVersion = versionFrom(opened.data?.binding?.herdrVersion ?? "");
@@ -174,11 +193,12 @@ export async function cmdPaneBuild(ctx: ExtensionCommandContext, args: string, o
       if (status.data.state !== "open" || status.data.ownership !== "verified") {
         throw new Error(`open postcondition 失败:state=${status.data.state},ownership=${status.data.ownership}`);
       }
+      const paneId = assertPaneIdentity(status.data, worktree.worktreePath, opened.data?.binding?.paneId);
       const summary = [
         `✓ ${epicId} ${epic.title}`,
         `  worktree:${worktree.worktreePath} (${worktree.created ? "created" : "reused"})`,
         `  branch:${worktree.branch}`,
-        `  pane:${status.data.binding?.paneId ?? opened.data.binding?.paneId ?? "unknown"} state=open agent=${status.data.runtime?.agentStatus ?? "unknown"}`,
+        `  pane:${paneId} state=open agent=${status.data.runtime?.agentStatus ?? "unknown"}`,
         `  trust:${status.data.trust} — 请在可见 pane 中人工确认 Trust/提示；本命令不会启动 role。`,
         ...readyLines(tasks),
       ].join("\n");
@@ -196,10 +216,11 @@ export async function cmdPaneBuild(ctx: ExtensionCommandContext, args: string, o
 }
 
 async function statusForEpic(repo: string, epicId: string, api: PaneApi, deps: PaneCommandDeps): Promise<EpicPaneCommandResult> {
-  const epic = requireEpic(deps, repo, epicId, true);
   const layout = deps.resolveLayout(repo, epicId);
-  const worktree = deps.listWorktrees(repo).find((record) => record.owned && record.epicId === epicId);
-  const tasks = readyForEpic(deps, repo, epicId);
+  const repositoryRoot = layout.repositoryRoot;
+  const epic = requireEpic(deps, repositoryRoot, epicId, true);
+  const worktree = deps.listWorktrees(repositoryRoot).find((record) => record.owned && record.epicId === epicId);
+  const tasks = readyForEpic(deps, repositoryRoot, epicId);
   if (!worktree || !fs.existsSync(layout.worktreePath)) {
     return {
       epicId, ok: true, paneState: "absent", branch: layout.branch, worktreePath: layout.worktreePath,
@@ -255,12 +276,22 @@ export async function cmdPaneClose(ctx: ExtensionCommandContext, args: string, o
   const results: EpicPaneCommandResult[] = [];
   for (const epicId of epicIds) {
     try {
-      const epic = requireEpic(deps, ctx.cwd, epicId, true);
       const layout = deps.resolveLayout(ctx.cwd, epicId);
-      const owned = deps.listWorktrees(ctx.cwd).find((record) => record.owned && record.epicId === epicId);
+      const repositoryRoot = layout.repositoryRoot;
+      const epic = requireEpic(deps, repositoryRoot, epicId, true);
+      const owned = deps.listWorktrees(repositoryRoot).find((record) => record.owned && record.epicId === epicId);
       if (!owned || !fs.existsSync(layout.worktreePath)) throw new Error(`owned epic worktree 不存在:${layout.worktreePath}`);
+      const before = await api.getProjectPaneStatus({ cwd: layout.worktreePath });
+      if (!before?.ok) throw new Error(publicError(before));
+      if (before.data.state !== "open" || before.data.ownership !== "verified" || before.data.safeToClose !== true || before.data.runtime?.agentStatus !== "idle") {
+        throw new Error(`pane close precondition 失败:state=${before.data.state},ownership=${before.data.ownership},safeToClose=${before.data.safeToClose},agent=${before.data.runtime?.agentStatus ?? "unknown"}`);
+      }
+      const paneId = assertPaneIdentity(before.data, layout.worktreePath);
       const closed = await api.closeProjectPane({ cwd: layout.worktreePath, requireIdle: true });
       if (!closed?.ok) throw new Error(publicError(closed));
+      if (closed.data?.disposition !== "closed" || closed.data?.binding?.paneId !== paneId) {
+        throw new Error(`pane close postcondition 失败:disposition=${closed.data?.disposition ?? "missing"},pane=${closed.data?.binding?.paneId ?? "missing"}`);
+      }
       results.push({
         epicId, ok: true, paneState: "closed", branch: layout.branch, worktreePath: layout.worktreePath,
         summary: [`✓ ${epicId} ${epic.title}`, `  pane:${closed.data.disposition}`, `  worktree:preserved ${layout.worktreePath}`, `  branch:preserved ${layout.branch}`].join("\n"),

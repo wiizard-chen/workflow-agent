@@ -158,7 +158,7 @@ WF_AGENT_HOME=/path wfpi      # 自定义 workflow-agent 路径
 /wf close <epicId...>   # 必须显式 epic；仅 Herdr 明确报告 owning Pi pane idle 才关闭，保留 worktree/branch
 ```
 
-默认 worktree 位于主仓库同级的 `.wf/<repo>/<epicId>`，branch 固定为 `epic/<epicId>`；测试可用 `WF_EPIC_WORKTREE_ROOT` 覆盖根目录。`/wf build` 只打开一个空白、可见、可人工介入的 Pi pane并提示人类确认 Trust，不调用 `subagent`、`workflowScript` 或 managed task worktree。当前版本门固定为 Pi `0.84.1`、Herdr `0.8.0` 与 exact fork commit `70a141cb32279659c2ea2682f6f0063b085cfa2d`；任一漂移都会 fail closed，需先重跑 SPIKE-3。`/wf close` 对 working/blocked/unknown/ownership mismatch 一律拒绝自动关闭。
+默认 worktree 位于主仓库同级的 `.wf/<repo>/<epicId>`，branch 固定为 `epic/<epicId>`；测试可用 `WF_EPIC_WORKTREE_ROOT` 覆盖根目录。`/wf build` 只打开一个空白、可见、可人工介入的 Pi pane并提示人类确认 Trust，不调用 `subagent`、`workflowScript` 或 managed task worktree。当前版本门固定为 Pi `0.84.1`、Herdr `0.8.0` 与 exact fork commit `70a141cb32279659c2ea2682f6f0063b085cfa2d`；任一漂移都会 fail closed，需先重跑 SPIKE-3。`/wf close` 对 working/blocked/unknown/ownership mismatch 一律拒绝自动关闭。可在 Herdr pane 中运行 `npm run smoke:e17-runtime` 重放 disposable end-to-end receipt；永久结果见 `docs/v2/E17_PROJECT_PANES_RECEIPT.md`。
 
 ## 经理 prompt(可编辑)
 

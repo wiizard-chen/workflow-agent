@@ -19,45 +19,61 @@ function context(cwd: string): { ctx: any; notifications: Array<{ message: strin
   };
 }
 
-function fixture(): { root: string; worktree: string; api: any; deps: PaneCommandDeps; calls: any[] } {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wf-pane-commands-"));
+function fixture(): { root: string; worktree: string; api: any; deps: PaneCommandDeps; calls: any[]; repoCalls: string[] } {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wf-pane-commands-")));
   const worktree = path.join(root, "epic-one");
   fs.mkdirSync(worktree);
   const calls: any[] = [];
+  const repoCalls: string[] = [];
   const api = {
     PROJECT_PANES_API_VERSION: 1 as const,
     async openProjectPane(options: any) {
       calls.push(["open", options]);
-      return { ok: true, data: { disposition: "opened", binding: { paneId: "pane-1", herdrVersion: "herdr 0.8.0" } } };
+      return { ok: true, data: { disposition: "opened", projectRoot: worktree, binding: { paneId: "pane-1", projectRoot: worktree, herdrVersion: "herdr 0.8.0" } } };
     },
     async getProjectPaneStatus(options: any) {
       calls.push(["status", options]);
       return { ok: true, data: {
-        state: "open", ownership: "verified", safeToClose: false, trust: "human-verification-required",
-        binding: { paneId: "pane-1" }, runtime: { paneId: "pane-1", agentStatus: "blocked", cwd: worktree },
+        state: "open", projectRoot: worktree, ownership: "verified", safeToClose: false, trust: "human-verification-required",
+        binding: { paneId: "pane-1", projectRoot: worktree }, runtime: { paneId: "pane-1", agentStatus: "blocked", cwd: worktree },
       } };
     },
     async closeProjectPane(options: any) {
       calls.push(["close", options]);
-      return { ok: true, data: { disposition: "closed", trust: "human-verification-required" } };
+      return { ok: true, data: { disposition: "closed", projectRoot: worktree, binding: { paneId: "pane-1", projectRoot: worktree }, trust: "human-verification-required" } };
     },
   };
   const deps: PaneCommandDeps = {
-    showEpic: (_repo, id) => ({ id, title: "Epic One", issue_type: "epic", status: "open", priority: 1, owner: null, created_at: "", updated_at: "" }),
-    children: () => [
+    showEpic: (repo, id) => {
+      repoCalls.push(repo);
+      return { id, title: "Epic One", issue_type: "epic", status: "open", priority: 1, owner: null, created_at: "", updated_at: "" };
+    },
+    children: (repo) => {
+      repoCalls.push(repo);
+      return [
       { id: "task-ready", title: "Ready", issue_type: "task", status: "open", priority: 1, owner: null, assignee: "pi-workflow.dev", created_at: "", updated_at: "" },
       { id: "task-blocked", title: "Blocked", issue_type: "task", status: "open", priority: 1, owner: null, assignee: "pi-workflow.reviewer", created_at: "", updated_at: "" },
-    ],
-    readyTasks: () => [
+      ];
+    },
+    readyTasks: (repo) => {
+      repoCalls.push(repo);
+      return [
       { id: "task-ready", title: "Ready", issue_type: "task", status: "open", priority: 1, owner: null, assignee: "pi-workflow.dev", created_at: "", updated_at: "" },
-      { id: "other-epic-task", title: "Other", issue_type: "task", status: "open", priority: 1, owner: null, created_at: "", updated_at: "" },
-    ],
-    ensureWorktree: (_repo, epicId) => ({
+      { id: "other-epic-task", title: "Other", issue_type: "task", status: "open", priority: 1, owner: null, assignee: "pi-workflow.dev", created_at: "", updated_at: "" },
+      ];
+    },
+    ensureWorktree: (repo, epicId) => {
+      repoCalls.push(repo);
+      return ({
       commonDir: path.join(root, "repo", ".git"), repositoryRoot: path.join(root, "repo"), worktreeBase: root,
       worktreePath: worktree, branch: `epic/${epicId}`, branchRef: `refs/heads/epic/${epicId}`, epicId,
       created: true, reused: false, head: "a".repeat(40),
-    }),
-    listWorktrees: () => [{ path: worktree, head: "a".repeat(40), branchRef: "refs/heads/epic/epic-one", branch: "epic/epic-one", epicId: "epic-one", bare: false, detached: false, owned: true }],
+      });
+    },
+    listWorktrees: (repo) => {
+      repoCalls.push(repo);
+      return [{ path: worktree, head: "a".repeat(40), branchRef: "refs/heads/epic/epic-one", branch: "epic/epic-one", epicId: "epic-one", bare: false, detached: false, owned: true }];
+    },
     resolveLayout: (_repo, epicId) => ({
       commonDir: path.join(root, "repo", ".git"), repositoryRoot: path.join(root, "repo"), worktreeBase: root,
       worktreePath: worktree, branch: `epic/${epicId}`, branchRef: `refs/heads/epic/${epicId}`, epicId,
@@ -69,7 +85,7 @@ function fixture(): { root: string; worktree: string; api: any; deps: PaneComman
     env: {},
     delay: async () => {},
   };
-  return { root, worktree, api, deps, calls };
+  return { root, worktree, api, deps, calls, repoCalls };
 }
 
 test("build validates preflight, opens one visible pane, checks status, and only displays ready child tasks", async () => {
@@ -84,6 +100,8 @@ test("build validates preflight, opens one visible pane, checks status, and only
     assert.equal(f.calls.some(([name]) => name === "close"), false);
     assert.match(notifications.at(-1)!.message, /human-verification-required/);
     assert.match(notifications.at(-1)!.message, /不会启动 role/);
+    assert.ok(f.repoCalls.length > 0);
+    assert.ok(f.repoCalls.every((repo) => repo === path.join(f.root, "repo")), JSON.stringify(f.repoCalls));
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
   }
@@ -106,6 +124,23 @@ test("build requires explicit epics and fails before mutation on runtime version
   }
 });
 
+test("build rejects ready tasks without canonical role assignees before creating a worktree or pane", async () => {
+  const f = fixture();
+  try {
+    f.deps.readyTasks = () => [{ id: "task-ready", title: "Ready", issue_type: "task", status: "open", priority: 1, owner: null, assignee: null, created_at: "", updated_at: "" }];
+    let ensured = false;
+    f.deps.ensureWorktree = () => { ensured = true; throw new Error("must not run"); };
+    const { ctx } = context(f.root);
+    const results = await cmdPaneBuild(ctx, "epic-one", f.deps);
+    assert.equal(results[0].ok, false);
+    assert.match(results[0].error!, /canonical pi-workflow role/);
+    assert.equal(ensured, false);
+    assert.equal(f.calls.some(([name]) => name === "open"), false);
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
 test("status reports worktree, branch, runtime, trust, and ready tasks", async () => {
   const f = fixture();
   try {
@@ -123,24 +158,60 @@ test("status reports worktree, branch, runtime, trust, and ready tasks", async (
   }
 });
 
-test("close is explicit, passes requireIdle, fails closed on blocked/unknown status, and preserves worktree", async () => {
+test("close is explicit, preflights open verified idle identity, passes requireIdle, and preserves worktree on races", async () => {
   const f = fixture();
   try {
     const missing = context(f.root);
     assert.deepEqual(await cmdPaneClose(missing.ctx, "", f.deps), []);
     assert.equal(f.calls.length, 0);
 
+    const blocked = context(f.root);
+    const blockedResults = await cmdPaneClose(blocked.ctx, "epic-one", f.deps);
+    assert.equal(blockedResults[0].ok, false);
+    assert.match(blockedResults[0].error!, /close precondition/);
+    assert.equal(f.calls.some(([name]) => name === "close"), false);
+    assert.equal(fs.existsSync(f.worktree), true);
+
+    f.api.getProjectPaneStatus = async (options: any) => {
+      f.calls.push(["status", options]);
+      return { ok: true, data: {
+        state: "open", projectRoot: f.worktree, ownership: "verified", safeToClose: true, trust: "human-verification-required",
+        binding: { paneId: "pane-1", projectRoot: f.worktree }, runtime: { paneId: "pane-1", agentStatus: "idle", cwd: f.worktree },
+      } };
+    };
     f.api.closeProjectPane = async (options: any) => {
       f.calls.push(["close", options]);
-      return { ok: false, error: { code: "PANE_NOT_IDLE", message: "pane is blocked" } };
+      return { ok: false, error: { code: "PANE_NOT_IDLE", message: "pane raced back to working" } };
     };
-    const blocked = context(f.root);
-    const results = await cmdPaneClose(blocked.ctx, "epic-one", f.deps);
+    const raced = context(f.root);
+    const results = await cmdPaneClose(raced.ctx, "epic-one", f.deps);
     assert.equal(results[0].ok, false);
     assert.match(results[0].error!, /PANE_NOT_IDLE/);
     assert.deepEqual(f.calls.at(-1), ["close", { cwd: f.worktree, requireIdle: true }]);
     assert.equal(fs.existsSync(f.worktree), true);
-    assert.match(blocked.notifications.at(-1)!.message, /fail-closed/);
+    assert.match(raced.notifications.at(-1)!.message, /fail-closed/);
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("close rejects absent/stale bindings and non-closed dispositions", async () => {
+  const f = fixture();
+  try {
+    f.api.getProjectPaneStatus = async () => ({ ok: true, data: { state: "absent", projectRoot: f.worktree, ownership: "unknown", safeToClose: true, trust: "human-verification-required" } });
+    const absent = await cmdPaneClose(context(f.root).ctx, "epic-one", f.deps);
+    assert.equal(absent[0].ok, false);
+    assert.match(absent[0].error!, /close precondition/);
+
+    f.api.getProjectPaneStatus = async () => ({ ok: true, data: {
+      state: "open", projectRoot: f.worktree, ownership: "verified", safeToClose: true, trust: "human-verification-required",
+      binding: { paneId: "pane-1", projectRoot: f.worktree }, runtime: { paneId: "pane-1", agentStatus: "idle" },
+    } });
+    f.api.closeProjectPane = async () => ({ ok: true, data: { disposition: "stale-binding-removed", binding: { paneId: "pane-1", projectRoot: f.worktree } } });
+    const stale = await cmdPaneClose(context(f.root).ctx, "epic-one", f.deps);
+    assert.equal(stale[0].ok, false);
+    assert.match(stale[0].error!, /close postcondition/);
+    assert.equal(fs.existsSync(f.worktree), true);
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
   }
