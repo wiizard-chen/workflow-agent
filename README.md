@@ -148,6 +148,18 @@ WF_AGENT_HOME=/path wfpi      # 自定义 workflow-agent 路径
 
 辅助命令:`/wf research [主题]`、`/wf analyze [--refresh]`、`/wf oracle`、`/wf status`、`/plan`、`/wf abort`。`researcher/scout/oracle` 只提供 advisory context，不修改 Beads、不替代 PRD writer，也不进入 close/finalize evidence。`/wf verify` 的命令不能为空；没有验证命令时 `/execute` 直接报错。
 
+### V2-Lite 可见 epic pane（E17）
+
+这组命令是手动、可观察的 pane 生命周期，不替代上面的 V1 `/execute`，也不会自动启动 dev/reviewer：
+
+```text
+/wf build <epicId...>    # 验证版本/API + Beads epic，创建/复用 external worktree，打开/聚焦 Herdr pane，显示 ready task
+/wf status [epicId...]  # 显示 worktree、branch、pane/runtime、Trust gate、ready task；有 active workflow 且无参数时也保留原 status
+/wf close <epicId...>   # 必须显式 epic；仅 Herdr 明确报告 owning Pi pane idle 才关闭，保留 worktree/branch
+```
+
+默认 worktree 位于主仓库同级的 `.wf/<repo>/<epicId>`，branch 固定为 `epic/<epicId>`；测试可用 `WF_EPIC_WORKTREE_ROOT` 覆盖根目录。`/wf build` 只打开一个空白、可见、可人工介入的 Pi pane并提示人类确认 Trust，不调用 `subagent`、`workflowScript` 或 managed task worktree。当前版本门固定为 Pi `0.84.1`、Herdr `0.8.0` 与 exact fork commit `70a141cb32279659c2ea2682f6f0063b085cfa2d`；任一漂移都会 fail closed，需先重跑 SPIKE-3。`/wf close` 对 working/blocked/unknown/ownership mismatch 一律拒绝自动关闭。
+
 ## 经理 prompt(可编辑)
 
 build 模式的经理行为由 `.pi/manager-prompt.md` 定义。注意它**不是 agent 定义**(manager 不再是独立 subagent,就是主 session 自己),而是一段在 `/execute` 时通过 `sendUserMessage` 注入主 session 的 prompt。你可以直接编辑这个文件调整经理的拆分/分配/测试策略,**不用改代码**。扩展注入时会附带运行上下文(reqId/repo/epicId/prd 路径)。

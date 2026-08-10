@@ -127,6 +127,12 @@ else
     exit 1
   fi
 fi
+PI_RUNTIME_VERSION="$($PI_EXECUTABLE --version 2>/dev/null || true)"
+if [[ -z "$PI_RUNTIME_VERSION" ]]; then
+  echo "❌ 无法读取 Pi runtime 版本:$PI_EXECUTABLE" >&2
+  exit 1
+fi
+export WF_PI_RUNTIME_VERSION="$PI_RUNTIME_VERSION"
 
 # cwd 保持当前目录(让 workflow 操作当前仓库)。
 if [[ "$PI_SUBAGENTS_EXPLICIT" == 1 ]]; then

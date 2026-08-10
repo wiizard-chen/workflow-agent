@@ -1,0 +1,274 @@
+import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import * as bd from "../../bd.ts";
+import { ensureEpicWorktree, listEpicWorktrees, resolveEpicWorktreeLayout, type EnsureEpicWorktreeResult } from "../epic-worktrees.ts";
+import { loadProjectPanesApi } from "../project-pane-api.ts";
+
+export const TESTED_PI_VERSION = "0.84.1";
+export const TESTED_HERDR_VERSION = "0.8.0";
+
+const CANONICAL_ASSIGNEES = new Set(["pi-workflow.dev", "pi-workflow.reviewer", "pi-workflow.final-reviewer"]);
+
+interface CommandResult {
+  status: number;
+  stdout: string;
+  stderr: string;
+}
+
+interface PaneApi {
+  PROJECT_PANES_API_VERSION: 1;
+  openProjectPane(options: { cwd: string; focus?: boolean }): Promise<any>;
+  getProjectPaneStatus(options: { cwd: string }): Promise<any>;
+  closeProjectPane(options: { cwd: string; requireIdle?: boolean }): Promise<any>;
+}
+
+export interface PaneCommandDeps {
+  showEpic(repo: string, epicId: string): bd.BdIssue;
+  children(repo: string, epicId: string): bd.BdIssue[];
+  readyTasks(repo: string): bd.BdIssue[];
+  ensureWorktree(repo: string, epicId: string): EnsureEpicWorktreeResult;
+  listWorktrees(repo: string): ReturnType<typeof listEpicWorktrees>;
+  resolveLayout(repo: string, epicId: string): ReturnType<typeof resolveEpicWorktreeLayout>;
+  loadApi(): Promise<PaneApi>;
+  run(command: string, args: string[]): CommandResult;
+  env: NodeJS.ProcessEnv;
+  delay(ms: number): Promise<void>;
+}
+
+export interface EpicPaneCommandResult {
+  epicId: string;
+  ok: boolean;
+  summary: string;
+  error?: string;
+  worktreePath?: string;
+  branch?: string;
+  paneState?: string;
+  agentStatus?: string;
+  trust?: string;
+  readyTaskIds?: string[];
+}
+
+const defaultDeps: PaneCommandDeps = {
+  showEpic: (repo, epicId) => bd.show(repo, epicId),
+  children: (repo, epicId) => bd.children(repo, epicId),
+  readyTasks: (repo) => bd.readyTasks(repo),
+  ensureWorktree: (repo, epicId) => ensureEpicWorktree(repo, epicId),
+  listWorktrees: (repo) => listEpicWorktrees(repo),
+  resolveLayout: (repo, epicId) => resolveEpicWorktreeLayout(repo, epicId),
+  loadApi: () => loadProjectPanesApi() as Promise<PaneApi>,
+  run: (command, args) => {
+    const result = spawnSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    return {
+      status: result.status ?? 1,
+      stdout: result.stdout ?? "",
+      stderr: result.error?.message ?? result.stderr ?? "",
+    };
+  },
+  env: process.env,
+  delay: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+};
+
+function mergedDeps(overrides: Partial<PaneCommandDeps> = {}): PaneCommandDeps {
+  return { ...defaultDeps, ...overrides };
+}
+
+export function parseEpicIds(args: string): string[] {
+  const ids = args.trim().split(/\s+/).filter(Boolean);
+  return [...new Set(ids)];
+}
+
+function versionFrom(text: string): string | undefined {
+  return text.match(/\b(\d+\.\d+\.\d+)\b/)?.[1];
+}
+
+export async function paneRuntimePreflight(overrides: Partial<PaneCommandDeps> = {}): Promise<{ api: PaneApi; piVersion: string; herdrVersion: string }> {
+  const deps = mergedDeps(overrides);
+  const piOutput = deps.env.WF_PI_RUNTIME_VERSION?.trim() || (() => {
+    const result = deps.run("pi", ["--version"]);
+    if (result.status !== 0) throw new Error(`无法检测 Pi 版本:${result.stderr.trim() || `exit ${result.status}`}`);
+    return result.stdout.trim();
+  })();
+  const piVersion = versionFrom(piOutput);
+  if (piVersion !== TESTED_PI_VERSION) {
+    throw new Error(`project pane 仅验证 Pi ${TESTED_PI_VERSION};当前 ${piVersion ?? (piOutput || "unknown")},请先重跑 SPIKE-3`);
+  }
+  const herdr = deps.run("herdr", ["--version"]);
+  if (herdr.status !== 0) throw new Error(`Herdr preflight 失败:${herdr.stderr.trim() || `exit ${herdr.status}`}`);
+  const herdrVersion = versionFrom(`${herdr.stdout}\n${herdr.stderr}`);
+  if (herdrVersion !== TESTED_HERDR_VERSION) {
+    throw new Error(`project pane 仅验证 Herdr ${TESTED_HERDR_VERSION};当前 ${herdrVersion ?? "unknown"},请先重跑 SPIKE-3`);
+  }
+  const api = await deps.loadApi();
+  if (api.PROJECT_PANES_API_VERSION !== 1) throw new Error(`project panes API 版本漂移:${String(api.PROJECT_PANES_API_VERSION)}`);
+  return { api, piVersion, herdrVersion };
+}
+
+function requireEpic(deps: PaneCommandDeps, repo: string, epicId: string, allowClosed: boolean): bd.BdIssue {
+  const issue = deps.showEpic(repo, epicId);
+  if (issue.issue_type !== "epic") throw new Error(`${epicId} 不是 Beads epic`);
+  if (!allowClosed && issue.status === "closed") throw new Error(`${epicId} 已关闭,拒绝 build pane`);
+  return issue;
+}
+
+function readyForEpic(deps: PaneCommandDeps, repo: string, epicId: string): bd.BdIssue[] {
+  const childIds = new Set(deps.children(repo, epicId).filter((issue) => issue.issue_type === "task").map((issue) => issue.id));
+  return deps.readyTasks(repo).filter((issue) => childIds.has(issue.id));
+}
+
+function readyLines(tasks: bd.BdIssue[]): string[] {
+  if (tasks.length === 0) return ["  ready: (none)"];
+  return tasks.map((task) => {
+    const assignee = task.assignee?.trim() || "unassigned";
+    const supported = assignee === "unassigned" || CANONICAL_ASSIGNEES.has(assignee);
+    return `  ready: ${task.id} [${assignee}]${supported ? "" : " ⚠ unsupported-assignee"} ${task.title}`;
+  });
+}
+
+function publicError(result: any): string {
+  if (result?.error) return `${result.error.code}: ${result.error.message}`;
+  return "unknown project-pane API error";
+}
+
+async function statusPostcondition(api: PaneApi, cwd: string, deps: PaneCommandDeps): Promise<any> {
+  let last: any;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    last = await api.getProjectPaneStatus({ cwd });
+    if (last?.ok && last.data?.state === "open" && last.data?.ownership === "verified") return last;
+    if (attempt < 4) await deps.delay(150);
+  }
+  return last;
+}
+
+function notifyResults(ctx: ExtensionCommandContext, title: string, results: EpicPaneCommandResult[]): void {
+  const failures = results.filter((result) => !result.ok);
+  const body = results.map((result) => result.summary).join("\n\n");
+  ctx.ui.notify(`${title}\n${body}`, failures.length ? "warning" : "info");
+}
+
+export async function cmdPaneBuild(ctx: ExtensionCommandContext, args: string, overrides: Partial<PaneCommandDeps> = {}): Promise<EpicPaneCommandResult[]> {
+  const epicIds = parseEpicIds(args);
+  if (epicIds.length === 0) {
+    ctx.ui.notify("用法:/wf build <epicId...>。build 只开/复用可见 pane,不会启动任何 role。", "error");
+    return [];
+  }
+  const deps = mergedDeps(overrides);
+  let api: PaneApi;
+  try { ({ api } = await paneRuntimePreflight(deps)); }
+  catch (error) { ctx.ui.notify(`project pane preflight 失败:${(error as Error).message}`, "error"); return []; }
+
+  const results: EpicPaneCommandResult[] = [];
+  for (const epicId of epicIds) {
+    try {
+      const epic = requireEpic(deps, ctx.cwd, epicId, false);
+      const tasks = readyForEpic(deps, ctx.cwd, epicId);
+      const worktree = deps.ensureWorktree(ctx.cwd, epicId);
+      const opened = await api.openProjectPane({ cwd: worktree.worktreePath, focus: true });
+      if (!opened?.ok) throw new Error(publicError(opened));
+      const openedHerdrVersion = versionFrom(opened.data?.binding?.herdrVersion ?? "");
+      if (openedHerdrVersion && openedHerdrVersion !== TESTED_HERDR_VERSION) {
+        throw new Error(`pane binding Herdr 版本漂移:${openedHerdrVersion}`);
+      }
+      const status = await statusPostcondition(api, worktree.worktreePath, deps);
+      if (!status?.ok) throw new Error(publicError(status));
+      if (status.data.state !== "open" || status.data.ownership !== "verified") {
+        throw new Error(`open postcondition 失败:state=${status.data.state},ownership=${status.data.ownership}`);
+      }
+      const summary = [
+        `✓ ${epicId} ${epic.title}`,
+        `  worktree:${worktree.worktreePath} (${worktree.created ? "created" : "reused"})`,
+        `  branch:${worktree.branch}`,
+        `  pane:${status.data.binding?.paneId ?? opened.data.binding?.paneId ?? "unknown"} state=open agent=${status.data.runtime?.agentStatus ?? "unknown"}`,
+        `  trust:${status.data.trust} — 请在可见 pane 中人工确认 Trust/提示；本命令不会启动 role。`,
+        ...readyLines(tasks),
+      ].join("\n");
+      results.push({
+        epicId, ok: true, summary, worktreePath: worktree.worktreePath, branch: worktree.branch,
+        paneState: status.data.state, agentStatus: status.data.runtime?.agentStatus, trust: status.data.trust,
+        readyTaskIds: tasks.map((task) => task.id),
+      });
+    } catch (error) {
+      results.push({ epicId, ok: false, error: (error as Error).message, summary: `✗ ${epicId}: ${(error as Error).message}` });
+    }
+  }
+  notifyResults(ctx, "E17 visible epic panes", results);
+  return results;
+}
+
+async function statusForEpic(repo: string, epicId: string, api: PaneApi, deps: PaneCommandDeps): Promise<EpicPaneCommandResult> {
+  const epic = requireEpic(deps, repo, epicId, true);
+  const layout = deps.resolveLayout(repo, epicId);
+  const worktree = deps.listWorktrees(repo).find((record) => record.owned && record.epicId === epicId);
+  const tasks = readyForEpic(deps, repo, epicId);
+  if (!worktree || !fs.existsSync(layout.worktreePath)) {
+    return {
+      epicId, ok: true, paneState: "absent", branch: layout.branch, worktreePath: layout.worktreePath,
+      readyTaskIds: tasks.map((task) => task.id),
+      summary: [`○ ${epicId} ${epic.title}`, `  worktree:absent (${layout.worktreePath})`, `  branch:${layout.branch}`, `  pane:absent`, ...readyLines(tasks)].join("\n"),
+    };
+  }
+  const status = await api.getProjectPaneStatus({ cwd: layout.worktreePath });
+  if (!status?.ok) throw new Error(publicError(status));
+  return {
+    epicId, ok: true, paneState: status.data.state, branch: layout.branch, worktreePath: layout.worktreePath,
+    agentStatus: status.data.runtime?.agentStatus, trust: status.data.trust, readyTaskIds: tasks.map((task) => task.id),
+    summary: [
+      `● ${epicId} ${epic.title}`,
+      `  worktree:${layout.worktreePath}`,
+      `  branch:${layout.branch}`,
+      `  pane:${status.data.state} ownership=${status.data.ownership} safeToClose=${status.data.safeToClose} agent=${status.data.runtime?.agentStatus ?? "unknown"}`,
+      `  trust:${status.data.trust}`,
+      ...readyLines(tasks),
+    ].join("\n"),
+  };
+}
+
+export async function cmdPaneStatus(ctx: ExtensionCommandContext, args: string, overrides: Partial<PaneCommandDeps> = {}): Promise<EpicPaneCommandResult[]> {
+  const deps = mergedDeps(overrides);
+  let api: PaneApi;
+  try { ({ api } = await paneRuntimePreflight(deps)); }
+  catch (error) { ctx.ui.notify(`project pane preflight 失败:${(error as Error).message}`, "error"); return []; }
+  let epicIds = parseEpicIds(args);
+  if (epicIds.length === 0) {
+    epicIds = deps.listWorktrees(ctx.cwd).filter((record) => record.owned && record.epicId).map((record) => record.epicId!);
+    if (epicIds.length === 0) { ctx.ui.notify("当前仓库没有 owned epic worktree/pane。", "info"); return []; }
+  }
+  const results: EpicPaneCommandResult[] = [];
+  for (const epicId of epicIds) {
+    try { results.push(await statusForEpic(ctx.cwd, epicId, api, deps)); }
+    catch (error) { results.push({ epicId, ok: false, error: (error as Error).message, summary: `✗ ${epicId}: ${(error as Error).message}` }); }
+  }
+  notifyResults(ctx, "E17 pane status", results);
+  return results;
+}
+
+export async function cmdPaneClose(ctx: ExtensionCommandContext, args: string, overrides: Partial<PaneCommandDeps> = {}): Promise<EpicPaneCommandResult[]> {
+  const epicIds = parseEpicIds(args);
+  if (epicIds.length === 0) {
+    ctx.ui.notify("用法:/wf close <epicId...>。必须显式指定 epic；worktree/branch 会保留。", "error");
+    return [];
+  }
+  const deps = mergedDeps(overrides);
+  let api: PaneApi;
+  try { ({ api } = await paneRuntimePreflight(deps)); }
+  catch (error) { ctx.ui.notify(`project pane preflight 失败:${(error as Error).message}`, "error"); return []; }
+  const results: EpicPaneCommandResult[] = [];
+  for (const epicId of epicIds) {
+    try {
+      const epic = requireEpic(deps, ctx.cwd, epicId, true);
+      const layout = deps.resolveLayout(ctx.cwd, epicId);
+      const owned = deps.listWorktrees(ctx.cwd).find((record) => record.owned && record.epicId === epicId);
+      if (!owned || !fs.existsSync(layout.worktreePath)) throw new Error(`owned epic worktree 不存在:${layout.worktreePath}`);
+      const closed = await api.closeProjectPane({ cwd: layout.worktreePath, requireIdle: true });
+      if (!closed?.ok) throw new Error(publicError(closed));
+      results.push({
+        epicId, ok: true, paneState: "closed", branch: layout.branch, worktreePath: layout.worktreePath,
+        summary: [`✓ ${epicId} ${epic.title}`, `  pane:${closed.data.disposition}`, `  worktree:preserved ${layout.worktreePath}`, `  branch:preserved ${layout.branch}`].join("\n"),
+      });
+    } catch (error) {
+      results.push({ epicId, ok: false, error: (error as Error).message, summary: `✗ ${epicId}: ${(error as Error).message}\n  close fail-closed;worktree/branch 未修改。` });
+    }
+  }
+  notifyResults(ctx, "E17 pane close", results);
+  return results;
+}

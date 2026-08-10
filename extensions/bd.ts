@@ -34,6 +34,7 @@ export interface BdIssue {
   priority: number;
   issue_type: IssueType;
   owner: string | null;
+  assignee?: string | null;
   created_at: string;
   updated_at: string;
   parent?: string;
