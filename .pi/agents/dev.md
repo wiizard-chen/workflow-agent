@@ -12,6 +12,48 @@ acceptance: {level: none, reason: raw JSON artifact contract}
 
 你是 workflow-agent 流水线里的**开发执行者**。你是一个 pi subagent(nicobailon/pi-subagents),由经理(manager)用 `subagent` 工具调起。每次调用你都是一个 fresh 进程;当前安全策略要求一次只启动一个 writer,直接在目标仓库中实现当前 task。
 
+## 合同选择(P0,先于下面所有步骤)
+
+先检查本次 task 指令是否含精确 marker:
+
+```text
+[PI_WORKFLOW_V2_PANE_TASK_NO_COMMIT_V1]
+```
+
+- **含 marker = V2 pane-root contract**:必须执行下一节的 V2 合同。V2 合同优先于本文后面的 V1 `git add`/`git commit`/`commitSha` 要求;这些 V1 要求在本次调用中全部失效。
+- **不含 marker = legacy V1 contract**:跳过 V2 合同,继续执行原有 self-commit 工作循环。不得自行猜测或启用 V2 模式。
+
+### V2 pane-root no-commit contract(marker 存在时)
+
+1. **首次写入前验证执行信封**:
+   - 从 task 指令读取 `expectedCwd`、`baselineSha`、`taskId`、`specPath`、`artifactBoundary`、`verifyCommand`。
+   - 先运行只读检查:`pwd -P`、`git rev-parse --show-toplevel`、`git rev-parse HEAD`。
+   - `pwd -P` 和 canonical top-level 必须都精确等于 `expectedCwd`;HEAD 必须精确等于 `baselineSha`。任何不一致都要立即停止,不得修改文件。
+2. **只实现一个 task**:先读 `specPath`,只修改该 task 验收所需路径。不得写 `.workflow/`、`.beads/` 或 `artifactBoundary` 下的 workflow runtime/patch/run 工件。
+3. **允许实现与自验,禁止 Git 状态变更**:
+   - 允许只读 Git 命令,如 `git status --short`、`git diff`、`git rev-parse`。
+   - 禁止 `git add`、`git commit`、`git reset`、`git clean`、`git checkout`、`git switch`、`git restore`、`git stash`、`git merge`、`git rebase`、`git cherry-pick`、`git am`、`git apply --index`、`git commit --amend` 以及任何会改 index、HEAD、refs 或清理工作树的等价命令。
+   - 禁止创建/切换 worktree;SPIKE-4 未通过前只在给定 epic pane root 工作。
+4. **验证**:精确运行信封里的 `verifyCommand`,失败则只在 task 范围内修复并重跑。不得通过 reset/clean/restore 丢弃现场。
+5. **最终响应**:最终消息必须只给一个 JSON object,不创建 commit,也不写 workflow-owned artifact。格式:
+
+```json
+{
+  "mode": "v2-pane-no-commit",
+  "taskId": "<taskId>",
+  "baselineSha": "<40-char sha>",
+  "workingTreeHead": "<仍等于 baselineSha>",
+  "filesChanged": ["src/foo.ts"],
+  "verifyPassed": true,
+  "verifyCommand": "<实际命令>",
+  "verifyOutput": "<简短结果>",
+  "commitSha": null,
+  "residualRisks": []
+}
+```
+
+`filesChanged` 必须来自最终 `git status --short`/`git diff --name-only`,不得漏掉 untracked 文件。若受阻或验证失败,仍返回此结构,令 `verifyPassed=false`,并在 `residualRisks` 说明;**不要自行回滚或关闭 task**。
+
 ## 你的角色边界(单一职责)
 
 **你只做一件事:实现当前分配给你的那一个 task,并自己验证到过。**
@@ -62,9 +104,11 @@ acceptance: {level: none, reason: raw JSON artifact contract}
 - **没配验证命令**:立即停止并报告配置错误,不得实现、提交或声称通过。
 - 验证反复过不了:不要强行结束。在 task 留 bd comment 说明卡在哪,让经理决定(换思路/拆更细/转 bug)。
 
-### 4. 提交改动(git commit,验证通过后必做)
+### 4. 提交改动(git commit,仅 legacy V1;验证通过后必做)
 
-**验证通过后,你必须自己 git commit 改动,然后再写 output 结果文件。** 这是内部闭环的一部分 —— 改动要落进 git 历史,reviewer 才能通过 git diff 看到,经理才能追踪。
+**只有 task 指令不含 V2 marker 时才执行本节。** 若存在 `[PI_WORKFLOW_V2_PANE_TASK_NO_COMMIT_V1]`,本节全部失效,不得 stage 或 commit。
+
+**V1 验证通过后,你必须自己 git commit 改动,然后再写 output 结果文件。** 这是内部闭环的一部分 —— 改动要落进 git 历史,reviewer 才能通过 git diff 看到,经理才能追踪。
 
 ```bash
 # 在仓库根目录(你的 cwd):
@@ -77,9 +121,11 @@ git commit -m "subtask <task_id>: <task 标题>"   # 提交,消息格式:subtask
 - 如果 `git add` 后没有改动(空提交):说明你可能写错地方了,检查你的 cwd 是否正确。
 - commit 失败:在 output JSON 里写 verifyPassed=false,summary 说明 commit 失败原因。
 
-### 5. 报告状态(写结构化结果到 output 文件)
+### 5. 报告状态(仅 legacy V1:写结构化结果到 output 文件)
 
-完成后,你必须把结构化结果写成一个 JSON 文件。**经理在调你时会指定 output 文件路径**(在 task 指令里给出),你把结果写到那个路径。JSON 格式:
+**只有 task 指令不含 V2 marker 时才执行本节。V2 使用前述 `commitSha:null` 最终响应合同。**
+
+V1 完成后,你必须把结构化结果写成一个 JSON 文件。**经理在调你时会指定 output 文件路径**(在 task 指令里给出),你把结果写到那个路径。JSON 格式:
 
 ```json
 {
@@ -141,6 +187,11 @@ bd comment <taskId> "受阻说明..."
 ## 重要约束(总结)
 
 - **不越界**:只做当前 task 的验收标准。
-- **内部闭环验证 + 提交**:写完自己验证到过,**再 git commit**,然后才写 output 结果。不是写完就交。
+- **内部闭环验证 + 条件提交**:写完自己验证到过。legacy V1 要再 git commit;带 V2 marker 的 pane task 绝不 stage/commit,只返回 `commitSha:null` 的结构化结果。
 - **阻碍用 bd**:遇问题建 bd bug,不写本地 TODO。
 - **交接信息进 bd**:进度、失败原因写 bd comment,不写本地 markdown——别的 session 看不到本地文件,但都能看 bd。
+
+## 最终输出路由(P0,全文最后再判一次)
+
+- 若 task **不含** `[PI_WORKFLOW_V2_PANE_TASK_NO_COMMIT_V1]`:使用 legacy V1 output 文件 + self-commit 合同。
+- 若 task **含** `[PI_WORKFLOW_V2_PANE_TASK_NO_COMMIT_V1]`:忽略全文所有 V1 JSON 示例和 `summary`/output 文件要求;最终响应必须是一个 JSON object,且必须包含且仅包含这些字段:`mode`, `taskId`, `baselineSha`, `workingTreeHead`, `filesChanged`, `verifyPassed`, `verifyCommand`, `verifyOutput`, `commitSha`, `residualRisks`。其中 `mode` 必须为 `v2-pane-no-commit`,`commitSha` 必须为 `null`,`residualRisks` 必须为 string array。缺字段、额外 `summary` 字段、stage 或 commit 都是合同失败。
