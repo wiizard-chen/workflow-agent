@@ -233,18 +233,40 @@ install_wfpi() {
   header "第 4 步:安装 wfpi 命令(~/.zshrc)"
   local zshrc="${HOME}/.zshrc"
   local marker="# --- workflow-agent:wfpi 命令"
-  if grep -q "$marker" "$zshrc" 2>/dev/null; then
-    skip "wfpi 已在 ~/.zshrc"
-  else
-    info "写入 wfpi 到 ~/.zshrc"
-    cat >> "$zshrc" << EOF
+  if grep -qF "$marker" "$zshrc" 2>/dev/null; then
+    local current_home=""
+    current_home="$(awk 'seen && /^export WF_AGENT_HOME=/{gsub(/^export WF_AGENT_HOME=|\"/, ""); print; exit} index($0, "# --- workflow-agent:wfpi 命令") {seen=1}' "$zshrc")"
+    if [[ "$current_home" == "$PROJECT_ROOT" ]]; then
+      skip "wfpi 已指向当前 project"
+      return
+    fi
+    info "更新既有 wfpi managed block:${current_home:-unknown} → $PROJECT_ROOT"
+    WF_SETUP_ZSHRC="$zshrc" WF_SETUP_PROJECT_ROOT="$PROJECT_ROOT" node <<'EOF'
+const fs = require("node:fs");
+const file = process.env.WF_SETUP_ZSHRC;
+const project = process.env.WF_SETUP_PROJECT_ROOT;
+const marker = "# --- workflow-agent:wfpi 命令";
+const text = fs.readFileSync(file, "utf8");
+const start = text.indexOf(marker);
+if (start < 0) throw new Error("wfpi marker disappeared during setup");
+const functionStart = text.indexOf("wfpi()", start);
+if (functionStart < 0) throw new Error("existing wfpi managed block is malformed");
+const lineEnd = text.indexOf("\n", functionStart);
+const end = lineEnd < 0 ? text.length : lineEnd + 1;
+const block = `${marker}(任意目录一键启动 pi + workflow 扩展) ---\nexport WF_AGENT_HOME=${JSON.stringify(project)}\nwfpi() { "$WF_AGENT_HOME/scripts/wfpi" "$@"; }\n`;
+fs.writeFileSync(file, text.slice(0, start) + block + text.slice(end));
+EOF
+    say "wfpi 已更新到当前 project(source ~/.zshrc 或重开终端生效)"
+    return
+  fi
+  info "写入 wfpi 到 ~/.zshrc"
+  cat >> "$zshrc" << EOF
 
 $marker(任意目录一键启动 pi + workflow 扩展) ---
 export WF_AGENT_HOME="$PROJECT_ROOT"
 wfpi() { "\$WF_AGENT_HOME/scripts/wfpi" "\$@"; }
 EOF
-    say "wfpi 已写入 ~/.zshrc(source ~/.zshrc 或重开终端生效)"
-  fi
+  say "wfpi 已写入 ~/.zshrc(source ~/.zshrc 或重开终端生效)"
 }
 
 # ---------------------------------------------------------------------------

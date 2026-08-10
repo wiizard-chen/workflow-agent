@@ -913,6 +913,7 @@ console.log("\nregression guards — P0/P1 fixes stay wired:");
   }
   check("setup migrates global pi-subagents from npm to the exact Git source", setupSource.includes(PINNED_PI_SUBAGENTS_COMMIT) && /pi remove npm:pi-subagents/.test(setupSource) && /pi install "\$PI_SUBAGENTS_SOURCE"/.test(setupSource));
   check("setup materializes the repository-local exact checkout", /pi install "\$PI_SUBAGENTS_SOURCE" -l --approve/.test(setupSource));
+  check("setup refreshes an existing managed wfpi alias to the current project", /更新既有 wfpi managed block/.test(setupSource) && /WF_SETUP_PROJECT_ROOT/.test(setupSource));
   check("setup no longer installs floating npm pi-subagents", !/pi install npm:pi-subagents/.test(setupSource));
 
   const devAgent = fs.readFileSync(new URL("../.pi/agents/dev.md", import.meta.url), "utf8");
