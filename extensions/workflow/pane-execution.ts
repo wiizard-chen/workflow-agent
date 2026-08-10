@@ -8,6 +8,7 @@ export type PaneRunKind = "dev" | "review";
 export type PaneRunStatus =
   | "running"
   | "paused"
+  | "awaiting-integration"
   | "completed"
   | "review-failed"
   | "partial-cleanup"
@@ -158,7 +159,7 @@ function validOptionalId(value: unknown): boolean {
 function validState(value: unknown, context: PaneExecutionContext): value is PaneRunState {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const state = value as Partial<PaneRunState>;
-  const statuses = new Set<PaneRunStatus>(["running", "paused", "completed", "review-failed", "partial-cleanup", "integration-failed"]);
+  const statuses = new Set<PaneRunStatus>(["running", "paused", "awaiting-integration", "completed", "review-failed", "partial-cleanup", "integration-failed"]);
   return state.schemaVersion === 1
     && Number.isInteger(state.revision) && Number(state.revision) >= 1
     && typeof state.ownerToken === "string" && /^[0-9a-f-]{36}$/.test(state.ownerToken)
@@ -247,8 +248,9 @@ function immutableRunMetadataMatches(current: PaneRunState, next: PaneRunState):
 
 function allowedTransition(from: PaneRunStatus, to: PaneRunStatus): boolean {
   if (["completed", "review-failed", "partial-cleanup", "integration-failed"].includes(from)) return false;
-  if (from === "running") return ["running", "paused", "completed", "review-failed", "partial-cleanup", "integration-failed"].includes(to);
-  return from === "paused" && ["running", "completed", "partial-cleanup", "integration-failed"].includes(to);
+  if (from === "running") return ["running", "paused", "awaiting-integration", "completed", "review-failed", "partial-cleanup", "integration-failed"].includes(to);
+  if (from === "awaiting-integration") return ["completed", "partial-cleanup", "integration-failed"].includes(to);
+  return from === "paused" && ["running", "awaiting-integration", "completed", "partial-cleanup", "integration-failed"].includes(to);
 }
 
 export function writePaneRunState(context: PaneExecutionContext, state: PaneRunState): void {
@@ -297,7 +299,7 @@ export function writePaneRunState(context: PaneExecutionContext, state: PaneRunS
 }
 
 export function paneRunBlocksClose(state: PaneRunState | undefined): boolean {
-  return !!state && ["running", "paused", "partial-cleanup", "integration-failed"].includes(state.status);
+  return !!state && ["running", "paused", "awaiting-integration", "partial-cleanup", "integration-failed"].includes(state.status);
 }
 
 export function createPaneRunState(

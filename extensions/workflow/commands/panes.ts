@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import * as bd from "../../bd.ts";
 import { ensureEpicWorktree, listEpicWorktrees, resolveEpicWorktreeLayout, type EnsureEpicWorktreeResult } from "../epic-worktrees.ts";
+import { readPaneRunState, resolveCurrentEpicPane, type PaneRunState } from "../pane-execution.ts";
 import { loadProjectPanesApi } from "../project-pane-api.ts";
 
 export const TESTED_PI_VERSION = "0.84.1";
@@ -34,6 +35,7 @@ export interface PaneCommandDeps {
   run(command: string, args: string[]): CommandResult;
   env: NodeJS.ProcessEnv;
   delay(ms: number): Promise<void>;
+  readRunState(cwd: string): PaneRunState | undefined;
 }
 
 export interface EpicPaneCommandResult {
@@ -47,6 +49,12 @@ export interface EpicPaneCommandResult {
   agentStatus?: string;
   trust?: string;
   readyTaskIds?: string[];
+  runId?: string;
+  runTaskId?: string;
+  runKind?: string;
+  runStatus?: string;
+  runAgent?: string;
+  runArtifactDir?: string;
 }
 
 const defaultDeps: PaneCommandDeps = {
@@ -67,6 +75,7 @@ const defaultDeps: PaneCommandDeps = {
   },
   env: process.env,
   delay: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  readRunState: (cwd) => readPaneRunState(resolveCurrentEpicPane(cwd)),
 };
 
 function mergedDeps(overrides: Partial<PaneCommandDeps> = {}): PaneCommandDeps {
@@ -230,15 +239,21 @@ async function statusForEpic(repo: string, epicId: string, api: PaneApi, deps: P
   }
   const status = await api.getProjectPaneStatus({ cwd: layout.worktreePath });
   if (!status?.ok) throw new Error(publicError(status));
+  const run = deps.readRunState(layout.worktreePath);
+  const runLine = run
+    ? `  run:${run.runId} task=${run.taskId} kind=${run.kind} agent=${run.agent} status=${run.status} child=${run.childRunId ?? "pending"} artifact=${run.artifactDir}`
+    : "  run:(none)";
   return {
     epicId, ok: true, paneState: status.data.state, branch: layout.branch, worktreePath: layout.worktreePath,
     agentStatus: status.data.runtime?.agentStatus, trust: status.data.trust, readyTaskIds: tasks.map((task) => task.id),
+    runId: run?.runId, runTaskId: run?.taskId, runKind: run?.kind, runStatus: run?.status, runAgent: run?.agent, runArtifactDir: run?.artifactDir,
     summary: [
       `● ${epicId} ${epic.title}`,
       `  worktree:${layout.worktreePath}`,
       `  branch:${layout.branch}`,
       `  pane:${status.data.state} ownership=${status.data.ownership} safeToClose=${status.data.safeToClose} agent=${status.data.runtime?.agentStatus ?? "unknown"}`,
       `  trust:${status.data.trust}`,
+      runLine,
       ...readyLines(tasks),
     ].join("\n"),
   };

@@ -84,6 +84,7 @@ function fixture(): { root: string; worktree: string; api: any; deps: PaneComman
       : { status: 0, stdout: "herdr 0.8.0\n", stderr: "" },
     env: {},
     delay: async () => {},
+    readRunState: () => undefined,
   };
   return { root, worktree, api, deps, calls, repoCalls };
 }
@@ -141,15 +142,24 @@ test("build rejects ready tasks without canonical role assignees before creating
   }
 });
 
-test("status reports worktree, branch, runtime, trust, and ready tasks", async () => {
+test("status reports worktree, branch, runtime, trust, ready tasks, and latest role run", async () => {
   const f = fixture();
   try {
+    f.deps.readRunState = () => ({
+      schemaVersion: 1, revision: 2, ownerToken: "00000000-0000-4000-8000-000000000001", epicId: "epic-one",
+      runId: "run-1", taskId: "task-ready", kind: "dev", agent: "pi-workflow.dev", status: "awaiting-integration",
+      worktreePath: f.worktree, repositoryRoot: path.join(f.root, "repo"), baseCommit: "a".repeat(40),
+      artifactDir: path.join(f.root, ".pi-workflow-runtime", "epic-one", "runs", "run-1"), startedAt: "now", updatedAt: "now", childRunId: "child-1",
+    });
     const { ctx, notifications } = context(f.root);
     const results = await cmdPaneStatus(ctx, "epic-one", f.deps);
     assert.equal(results[0].ok, true);
     assert.equal(results[0].paneState, "open");
     assert.equal(results[0].agentStatus, "blocked");
     assert.equal(results[0].trust, "human-verification-required");
+    assert.equal(results[0].runId, "run-1");
+    assert.equal(results[0].runStatus, "awaiting-integration");
+    assert.match(notifications.at(-1)!.message, /run:run-1 task=task-ready kind=dev/);
     assert.match(notifications.at(-1)!.message, /safeToClose=false/);
     assert.match(notifications.at(-1)!.message, /task-ready/);
     assert.doesNotMatch(notifications.at(-1)!.message, /other-epic-task/);

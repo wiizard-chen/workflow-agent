@@ -19,6 +19,7 @@
     "test:e17-provenance": "node scripts/test-wfpi-project-provenance.mjs",
     "test:e31-context": "node --experimental-strip-types --test test/pane-execution.test.ts",
     "test:e31-dev-contract": "node --experimental-strip-types --test test/dev-contract.test.ts",
+    "test:e31-delegation": "node --experimental-strip-types --test test/delegation-client.test.ts test/manual-task-commands.test.ts",
     "smoke:e17-runtime": "node --experimental-strip-types scripts/e17-runtime-smoke.mjs",
     "test:v2": "npm --workspace=@pi-workflow/v2-domain run test && npm --workspace=@pi-workflow/v2-readiness run test && npm --workspace=@pi-workflow/v2-protocol run test && npm --workspace=@pi-workflow/v2-testkit run test && npm --workspace=@pi-workflow/workflowd run test && npm --workspace=@pi-workflow/workflow-worker run test && npm run test:e11",
     "test:e11": "npm run build:v2 && node scripts/e11-walking-skeleton.mjs && node --test test/e11-walking-skeleton.test.mjs",

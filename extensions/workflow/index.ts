@@ -10,7 +10,7 @@ import { syncSubagentCapabilityCeiling, validateAdvisoryLaunchContract } from ".
 import {
   cmdAbort, cmdAnalyze, cmdBug, cmdDone, cmdExecute, cmdNew, cmdPlan,
   cmdPrd, cmdResearch, cmdOracle, cmdResume, cmdStatus, cmdTask, cmdVerify,
-  cmdPaneBuild, cmdPaneStatus, cmdPaneClose,
+  cmdPaneBuild, cmdPaneStatus, cmdPaneClose, cmdPaneNext, cmdPaneReview,
   confirmAndSaveSuggestedVerifyCommand,
 } from "./commands.ts";
 import {
@@ -266,9 +266,9 @@ export default function workflowExtension(pi: ExtensionAPI): void {
 
   // Commands (always registered — there's only one session now, no WF_ROLE split).
   pi.registerCommand("wf", {
-      description: "workflow 流水线:new / research / analyze / prd / oracle / build / status / close / verify / execute / resume / bug / task / done / abort",
+      description: "workflow 流水线:new / research / analyze / prd / oracle / build / next / review / status / close / verify / execute / resume / bug / task / done / abort",
       getArgumentCompletions: (prefix: string) => {
-        const subs = ["new", "research", "analyze", "prd", "oracle", "build", "status", "close", "verify", "execute", "resume", "bug", "task", "done", "abort", "help"];
+        const subs = ["new", "research", "analyze", "prd", "oracle", "build", "next", "review", "status", "close", "verify", "execute", "resume", "bug", "task", "done", "abort", "help"];
         const f = subs.filter((s) => s.startsWith(prefix));
         return f.length ? f.map((s) => ({ value: s, label: s })) : null;
       },
@@ -288,6 +288,8 @@ export default function workflowExtension(pi: ExtensionAPI): void {
             await cmdAnalyze(pi, ctx); break;
           }
           case "build": await cmdPaneBuild(ctx, rest); break;
+          case "next": await cmdPaneNext(ctx, rest, pi.events); break;
+          case "review": await cmdPaneReview(ctx, rest, pi.events); break;
           case "status": {
             if (!rest && wf) {
               cmdStatus(ctx);
@@ -319,6 +321,8 @@ export default function workflowExtension(pi: ExtensionAPI): void {
               "/execute [prd路径]      进入 build;要求非空验证命令",
               "/execute --dry-run      只拆 task + 汇报计划,不派 dev",
               "/wf build <epic...>     创建/复用 external worktree,打开可见 Herdr pane,显示 ready task；不启动 role",
+              "/wf next <taskId>       仅在 owned epic pane root 原子 claim 并前台启动一个 V2 no-commit dev",
+              "/wf review <taskId>     仅在 task integration 后前台启动一个 structured reviewer；pass 才 close task",
               "/wf status [epic...]   显示 pane/worktree/branch/runtime/trust/ready；无参数兼容当前 workflow status",
               "/wf close <epic...>    requireIdle 安全关闭 pane；必须显式 epic,保留 worktree/branch",
               "/wf done                退出当前 V1 active epic,恢复普通 Pi;之后可 resume",

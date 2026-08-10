@@ -68,7 +68,7 @@ export interface ProjectPanesApi {
   readProjectPaneBinding(projectRoot: string): PaneBinding | undefined;
 }
 
-export type PinnedPiSubagentsApiName = "capability-ceiling" | "preflight" | "project-panes";
+export type PinnedPiSubagentsApiName = "capability-ceiling" | "delegation" | "preflight" | "project-panes";
 export type ProjectPaneModuleImporter = (specifier: string) => Promise<unknown>;
 export type PinnedHeadResolver = (packageRoot: string) => string | undefined;
 
@@ -147,6 +147,42 @@ function asProjectPanesApi(value: unknown, source = PINNED_PI_SUBAGENTS_SOURCE):
     if (typeof api[name] !== "function") throw new Error(`pi-subagents project-panes API missing ${name}() (${source})`);
   }
   return value as ProjectPanesApi;
+}
+
+export interface DelegationPublicApi {
+  SUBAGENT_DELEGATION_REQUEST_EVENT: string;
+  SUBAGENT_DELEGATION_STARTED_EVENT: string;
+  SUBAGENT_DELEGATION_UPDATE_EVENT: string;
+  SUBAGENT_DELEGATION_RESPONSE_EVENT: string;
+  SUBAGENT_DELEGATION_CANCEL_EVENT: string;
+}
+
+function asDelegationApi(value: unknown, source = PINNED_PI_SUBAGENTS_SOURCE): DelegationPublicApi {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`pi-subagents delegation module is not an object (${source})`);
+  }
+  const api = value as Record<string, unknown>;
+  const expected = {
+    SUBAGENT_DELEGATION_REQUEST_EVENT: "prompt-template:subagent:request",
+    SUBAGENT_DELEGATION_STARTED_EVENT: "prompt-template:subagent:started",
+    SUBAGENT_DELEGATION_UPDATE_EVENT: "prompt-template:subagent:update",
+    SUBAGENT_DELEGATION_RESPONSE_EVENT: "prompt-template:subagent:response",
+    SUBAGENT_DELEGATION_CANCEL_EVENT: "prompt-template:subagent:cancel",
+  } as const;
+  for (const [name, event] of Object.entries(expected)) {
+    if (api[name] !== event) throw new Error(`pi-subagents delegation API mismatch:${name}=${String(api[name])} (${source})`);
+  }
+  return value as DelegationPublicApi;
+}
+
+export async function loadDelegationApi(options: {
+  sourceProjectRoot?: string;
+  agentHome?: string;
+  explicitRoot?: string;
+  importer?: ProjectPaneModuleImporter;
+  resolveHead?: PinnedHeadResolver;
+} = {}): Promise<DelegationPublicApi> {
+  return asDelegationApi(await loadPinnedPiSubagentsPublicApi("delegation", options));
 }
 
 export async function loadProjectPanesApi(options: {
