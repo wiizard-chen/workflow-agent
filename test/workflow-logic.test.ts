@@ -42,6 +42,12 @@ import {
   validateSubagentCall, withPlanInterrogationSystemPrompt, workflowAgentEffort, workflowAgentModel,
 } from "../extensions/workflow/runtime.ts";
 import { PLAN_ADVISORY_TOOLS, syncSubagentCapabilityCeiling } from "../extensions/workflow/capabilities.ts";
+import {
+  PINNED_PI_SUBAGENTS_COMMIT,
+  PINNED_PI_SUBAGENTS_SOURCE,
+  loadProjectPanesApi,
+  projectPaneApiCandidates,
+} from "../extensions/workflow/project-pane-api.ts";
 import { persistReviewerFeedback, reviewerRetryDecision } from "../extensions/workflow/tools/beads.ts";
 import { confirmAndSaveSuggestedVerifyCommand } from "../extensions/workflow/commands/plan.ts";
 import {
@@ -64,7 +70,7 @@ import {
 
 function workflowSource(): string {
   return [
-    "runtime.ts", "capabilities.ts",
+    "runtime.ts", "capabilities.ts", "project-pane-api.ts",
     "commands/plan.ts", "commands/lifecycle.ts", "commands/issues.ts", "commands/build.ts",
     "tools/split.ts", "tools/beads.ts", "tools/verification.ts",
     "manager-tools.ts", "index.ts",
@@ -271,6 +277,68 @@ console.log("\nmodel profile availability guard:");
   check("main role fails closed when resolved model drifts", !(await useRole(wrongModelPi, wrongModelCtx, { provider: "codex2api", model: "gpt-5.6-sol", effort: "xhigh" })));
   const clampedPi = { ...fakePi, getThinkingLevel: () => "high" } as any;
   check("main role fails closed when effort is clamped", !(await useRole(clampedPi, fakeCtx, { provider: "codex2api", model: "gpt-5.6-sol", effort: "xhigh" })));
+}
+
+console.log("\npublic project-pane API loader:");
+{
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wf-pane-api-"));
+  const agentHome = path.join(root, "agent-home");
+  const fakePackage = path.join(root, "exact-package");
+  try {
+    fs.mkdirSync(path.join(fakePackage, "src", "api"), { recursive: true });
+    fs.writeFileSync(path.join(fakePackage, "src", "api", "project-panes.ts"), [
+      "export const PROJECT_PANES_API_VERSION = 1;",
+      "export async function openProjectPane() { return { ok: true, data: {} }; }",
+      "export async function getProjectPaneStatus() { return { ok: true, data: {} }; }",
+      "export async function closeProjectPane() { return { ok: true, data: {} }; }",
+      "export function readProjectPaneBinding() { return undefined; }",
+    ].join("\n"));
+    const candidates = projectPaneApiCandidates(root, agentHome, fakePackage);
+    check("explicit exact Git candidate has precedence", candidates[0].includes("/exact-package/src/api/project-panes.ts"));
+    check("loader candidates never import inspector internals or npm/bare packages", candidates.every((candidate) => !candidate.includes("/inspectors/") && !candidate.includes("/npm/") && !candidate.startsWith("pi-subagents/")));
+    const apiValue = {
+      PROJECT_PANES_API_VERSION: 1,
+      openProjectPane: async () => ({ ok: true, data: {} }),
+      getProjectPaneStatus: async () => ({ ok: true, data: {} }),
+      closeProjectPane: async () => ({ ok: true, data: {} }),
+      readProjectPaneBinding: () => undefined,
+    };
+    const loaded = await loadProjectPanesApi({
+      sourceProjectRoot: root,
+      agentHome,
+      explicitRoot: fakePackage,
+      resolveHead: () => PINNED_PI_SUBAGENTS_COMMIT,
+    });
+    check("loader imports the actual public API file from the pinned Git path", loaded.PROJECT_PANES_API_VERSION === 1 && typeof loaded.openProjectPane === "function");
+    let driftRejected = false;
+    try {
+      await loadProjectPanesApi({
+        sourceProjectRoot: root,
+        agentHome,
+        explicitRoot: fakePackage,
+        resolveHead: () => PINNED_PI_SUBAGENTS_COMMIT,
+        importer: async () => ({ ...apiValue, PROJECT_PANES_API_VERSION: 2 }),
+      });
+    } catch (error) { driftRejected = /version mismatch/.test((error as Error).message); }
+    check("loader fails closed on project-pane API version drift", driftRejected);
+    let provenanceRejected = false;
+    try {
+      await loadProjectPanesApi({
+        sourceProjectRoot: root,
+        agentHome,
+        explicitRoot: fakePackage,
+        resolveHead: () => "0".repeat(40),
+        importer: async () => apiValue,
+      });
+    } catch (error) { provenanceRejected = /expected HEAD/.test((error as Error).message); }
+    check("loader rejects an importable checkout at the wrong Git commit", provenanceRejected);
+    let missingRejected = false;
+    try {
+      await loadProjectPanesApi({ sourceProjectRoot: root, agentHome: path.join(root, "missing-agent"), explicitRoot: path.join(root, "missing-package") });
+    } catch (error) { missingRejected = /未找到匹配的 Git checkout/.test((error as Error).message); }
+    check("loader reports a missing exact package", missingRejected);
+    check("fork commit pin is exact and reflected in the package source", /^[0-9a-f]{40}$/.test(PINNED_PI_SUBAGENTS_COMMIT) && PINNED_PI_SUBAGENTS_SOURCE.endsWith(`@${PINNED_PI_SUBAGENTS_COMMIT}`));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }
 
 console.log("\nPLAN builtin advisory capability guard:");
@@ -616,7 +684,7 @@ console.log("\nregression guard — modular workflow layout:");
 {
   const entry = fs.readFileSync(new URL("../extensions/workflow.ts", import.meta.url), "utf8");
   const requiredModules = [
-    "runtime.ts", "capabilities.ts", "index.ts", "commands.ts", "manager-tools.ts",
+    "runtime.ts", "capabilities.ts", "project-pane-api.ts", "index.ts", "commands.ts", "manager-tools.ts",
     "commands/plan.ts", "commands/lifecycle.ts", "commands/issues.ts", "commands/build.ts",
     "tools/split.ts", "tools/beads.ts", "tools/verification.ts",
   ];
@@ -813,8 +881,39 @@ console.log("\nregression guards — P0/P1 fixes stay wired:");
   const settings = JSON.parse(fs.readFileSync(new URL("../.pi/settings.json", import.meta.url), "utf8"));
   const pkgs: string[] = settings.packages ?? [];
   check(".pi/settings.json has a packages array", Array.isArray(pkgs) && pkgs.length > 0, JSON.stringify(settings));
-  check(".pi/settings.json lists pi-subagents", pkgs.some((p) => p.includes("pi-subagents")), JSON.stringify(pkgs));
+  check(".pi/settings.json pins exact pi-subagents fork source", pkgs.filter((p) => p.includes("pi-subagents")).length === 1 && pkgs.includes(PINNED_PI_SUBAGENTS_SOURCE), JSON.stringify(pkgs));
+  check(".pi/settings.json has no floating npm pi-subagents", !pkgs.some((p) => p.startsWith("npm:pi-subagents")), JSON.stringify(pkgs));
   check(".pi/settings.json lists pi-web-access", pkgs.some((p) => p.includes("pi-web-access")), JSON.stringify(pkgs));
+
+  const wfpiSource = fs.readFileSync(new URL("../scripts/wfpi", import.meta.url), "utf8");
+  const setupSource = fs.readFileSync(new URL("../scripts/setup.sh", import.meta.url), "utf8");
+  check("wfpi binds the actual tool and public APIs to one exact pi-subagents checkout", wfpiSource.includes(PINNED_PI_SUBAGENTS_COMMIT) && /WF_PI_SUBAGENTS_ROOT/.test(wfpiSource) && /PI_SUBAGENTS_EXPLICIT/.test(wfpiSource) && /TARGET_PI_SUBAGENTS_ROOT/.test(wfpiSource));
+  check("wfpi rejects non-exact pi-subagents settings", /pi-subagents/.test(wfpiSource) && /非 exact pi-subagents source/.test(wfpiSource));
+  const staleHome = fs.mkdtempSync(path.join(os.tmpdir(), "wfpi-stale-package-"));
+  try {
+    const staleAgent = path.join(staleHome, "agent");
+    const target = path.join(staleHome, "target");
+    fs.mkdirSync(staleAgent, { recursive: true });
+    fs.mkdirSync(target, { recursive: true });
+    fs.writeFileSync(path.join(staleAgent, "settings.json"), JSON.stringify({ packages: [PINNED_PI_SUBAGENTS_SOURCE] }));
+    const result = spawnSync("bash", [path.join(process.cwd(), "scripts", "wfpi")], {
+      cwd: target,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        HOME: staleHome,
+        PI_CODING_AGENT_DIR: staleAgent,
+        WF_AGENT_HOME: process.cwd(),
+        WF_PI_EXECUTABLE: "/usr/bin/true",
+      },
+    });
+    check("wfpi fails before Pi when configured exact checkout is missing", result.status !== 0 && /user settings.*checkout 缺失或漂移/.test(result.stderr), result.stderr);
+  } finally {
+    fs.rmSync(staleHome, { recursive: true, force: true });
+  }
+  check("setup migrates global pi-subagents from npm to the exact Git source", setupSource.includes(PINNED_PI_SUBAGENTS_COMMIT) && /pi remove npm:pi-subagents/.test(setupSource) && /pi install "\$PI_SUBAGENTS_SOURCE"/.test(setupSource));
+  check("setup materializes the repository-local exact checkout", /pi install "\$PI_SUBAGENTS_SOURCE" -l --approve/.test(setupSource));
+  check("setup no longer installs floating npm pi-subagents", !/pi install npm:pi-subagents/.test(setupSource));
 
   const devAgent = fs.readFileSync(new URL("../.pi/agents/dev.md", import.meta.url), "utf8");
   const reviewerAgent = fs.readFileSync(new URL("../.pi/agents/reviewer.md", import.meta.url), "utf8");

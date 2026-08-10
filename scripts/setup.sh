@@ -59,6 +59,10 @@ done
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 ZSHRC="${ZSHRC:-$HOME/.zshrc}"
+PI_SUBAGENTS_PIN="70a141cb32279659c2ea2682f6f0063b085cfa2d"
+PI_SUBAGENTS_SOURCE="git:github.com/wiizard-chen/pi-subagents@${PI_SUBAGENTS_PIN}"
+PI_AGENT_HOME="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+PI_SUBAGENTS_ROOT="$PI_AGENT_HOME/git/github.com/wiizard-chen/pi-subagents"
 
 printf "${C_BOLD}${C_BLUE}pi-workflow 一键安装${C_RESET}\n"
 printf "${C_DIM}  project: %s${C_RESET}\n" "$PROJECT_ROOT"
@@ -85,13 +89,40 @@ install_tools() {
     say "pi 装好 $(pi --version 2>/dev/null || echo '')"
   fi
 
-  # --- pi-subagents (subagent 能力,dev/reviewer 依赖)---
-  if pi list 2>/dev/null | grep -q "pi-subagents"; then
-    skip "pi-subagents 已装"
+  # --- pi-subagents (exact A2 fork pin; subagent + public pane API)---
+  # npm and Git package identities differ, so remove a stale floating npm
+  # source before installing the exact Git checkout. Otherwise both extensions
+  # may register competing `subagent` tools.
+  if [[ -f "$PI_AGENT_HOME/settings.json" ]] && grep -q 'npm:pi-subagents' "$PI_AGENT_HOME/settings.json"; then
+    info "移除浮动 npm:pi-subagents"
+    pi remove npm:pi-subagents --approve || die "移除旧 pi-subagents 失败"
+  fi
+  local installed_head=""
+  [[ -d "$PI_SUBAGENTS_ROOT" ]] && installed_head="$(git -C "$PI_SUBAGENTS_ROOT" rev-parse HEAD 2>/dev/null || true)"
+  if [[ "$installed_head" == "$PI_SUBAGENTS_PIN" ]]; then
+    skip "pi-subagents exact pin ${PI_SUBAGENTS_PIN:0:12} 已装"
   else
-    info "装 pi-subagents(dev/reviewer subagent 插件)"
-    pi install npm:pi-subagents || die "pi install pi-subagents 失败"
-    say "pi-subagents 装好"
+    info "装 pi-subagents exact fork pin ${PI_SUBAGENTS_PIN:0:12}"
+    pi install "$PI_SUBAGENTS_SOURCE" --approve || die "pi install exact pi-subagents 失败"
+    installed_head="$(git -C "$PI_SUBAGENTS_ROOT" rev-parse HEAD 2>/dev/null || true)"
+    [[ "$installed_head" == "$PI_SUBAGENTS_PIN" ]] || die "pi-subagents checkout 漂移:期望 $PI_SUBAGENTS_PIN,实际 ${installed_head:-missing}"
+    say "pi-subagents exact pin 装好"
+  fi
+
+  # Materialize the repository-local package declared by .pi/settings.json too.
+  # wfpi intentionally refuses to start while a configured checkout is missing
+  # because Pi could reconcile it concurrently with another explicit clone.
+  local project_subagents_root="$PROJECT_ROOT/.pi/git/github.com/wiizard-chen/pi-subagents"
+  local project_head=""
+  [[ -d "$project_subagents_root" ]] && project_head="$(git -C "$project_subagents_root" rev-parse HEAD 2>/dev/null || true)"
+  if [[ "$project_head" == "$PI_SUBAGENTS_PIN" ]]; then
+    skip "project-local pi-subagents exact pin ${PI_SUBAGENTS_PIN:0:12} 已装"
+  else
+    info "装 project-local pi-subagents exact fork pin ${PI_SUBAGENTS_PIN:0:12}"
+    (cd "$PROJECT_ROOT" && pi install "$PI_SUBAGENTS_SOURCE" -l --approve) || die "project-local pi install exact pi-subagents 失败"
+    project_head="$(git -C "$project_subagents_root" rev-parse HEAD 2>/dev/null || true)"
+    [[ "$project_head" == "$PI_SUBAGENTS_PIN" ]] || die "project-local pi-subagents checkout 漂移:期望 $PI_SUBAGENTS_PIN,实际 ${project_head:-missing}"
+    say "project-local pi-subagents exact pin 装好"
   fi
 
   # --- beads/bd (brew)---
@@ -235,7 +266,14 @@ EOF
 # ---------------------------------------------------------------------------
 header "验证"
 printf "  %-18s" "pi";      have pi      && printf "${C_GREEN}✓ %s${C_RESET}\n" "$(pi --version 2>/dev/null)"      || printf "${C_YELLOW}✗ 未装${C_RESET}\n"
-printf "  %-18s" "pi-subagents"; pi list 2>/dev/null | grep -q "pi-subagents" && printf "${C_GREEN}✓ 已装${C_RESET}\n" || printf "${C_YELLOW}✗ 未装${C_RESET}\n"
+printf "  %-18s" "pi-subagents";
+installed_pi_subagents_head=""
+[[ -d "$PI_SUBAGENTS_ROOT" ]] && installed_pi_subagents_head="$(git -C "$PI_SUBAGENTS_ROOT" rev-parse HEAD 2>/dev/null || true)"
+if [[ "$installed_pi_subagents_head" == "$PI_SUBAGENTS_PIN" ]]; then
+  printf "${C_GREEN}✓ exact %s${C_RESET}\n" "${PI_SUBAGENTS_PIN:0:12}"
+else
+  printf "${C_YELLOW}✗ 期望 exact %s,实际 %s${C_RESET}\n" "${PI_SUBAGENTS_PIN:0:12}" "${installed_pi_subagents_head:-未安装}"
+fi
 printf "  %-18s" "bd";       have bd       && printf "${C_GREEN}✓ %s${C_RESET}\n" "$(bd --version 2>/dev/null)"       || printf "${C_YELLOW}✗ 未装${C_RESET}\n"
 
 printf "  %-18s" "DEEPSEEK_API_KEY"

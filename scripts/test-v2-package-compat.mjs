@@ -29,6 +29,8 @@ import { pathToFileURL } from "node:url";
 
 const MODES = new Set(["local-source", "clone-parity", "pi-git-install"]);
 const EXPECTED_AGENTS = ["dev", "reviewer"];
+const PI_SUBAGENTS_PIN = "70a141cb32279659c2ea2682f6f0063b085cfa2d";
+const PI_SUBAGENTS_SOURCE = `git:github.com/wiizard-chen/pi-subagents@${PI_SUBAGENTS_PIN}`;
 // This is the complete user-owned Pi state relevant to this harness. Sessions
 // are deliberately fingerprinted too: no-session must not be a claim made from
 // our temporary path; it must leave the user's real transcript tree unchanged.
@@ -310,11 +312,14 @@ function readSettings(agentDir) {
   return settings;
 }
 async function installSubagents(target, isolated, tools, supervisor) {
-  const result = await runCommand(supervisor, tools.pi, ["install", "npm:pi-subagents"], { cwd: target, env: isolated.env, timeoutMs: 120_000, label: "isolated pi install npm:pi-subagents" });
+  const result = await runCommand(supervisor, tools.pi, ["install", PI_SUBAGENTS_SOURCE], { cwd: target, env: isolated.env, timeoutMs: 120_000, label: "isolated pi install exact Git pi-subagents" });
   const settings = readSettings(isolated.agent);
-  if (!Array.isArray(settings.packages) || !settings.packages.includes("npm:pi-subagents")) fail("isolated settings did not register npm:pi-subagents");
-  const packageRoot = join(isolated.agent, "npm", "node_modules", "pi-subagents");
+  if (!Array.isArray(settings.packages) || !settings.packages.includes(PI_SUBAGENTS_SOURCE)) fail("isolated settings did not register exact Git pi-subagents");
+  if (settings.packages.some((entry) => typeof entry === "string" && entry.startsWith("npm:pi-subagents"))) fail("isolated settings retained floating npm pi-subagents");
+  const packageRoot = join(isolated.agent, "git", "github.com", "wiizard-chen", "pi-subagents");
   assertFile(join(packageRoot, "package.json"), "isolated pi-subagents package");
+  const head = await runCommand(supervisor, tools.git, ["-C", packageRoot, "rev-parse", "HEAD"], { cwd: target, env: isolated.env, timeoutMs: 30_000, label: "isolated pi-subagents exact HEAD" });
+  assertEqual(head.stdout.trim(), PI_SUBAGENTS_PIN, "isolated pi-subagents commit");
   return { packageRoot, output: shortOutput(`${result.stdout}\n${result.stderr}`) };
 }
 
@@ -435,7 +440,7 @@ async function resourceRegistry(target, env, expectedRoot, piSubagentsRoot, expe
   const subagentTool = runtime.tools.find((entry) => entry?.name === "subagent");
   if (!subagentTool) fail("isolated Pi did not load pi-subagents extension tool");
   const subagentSource = subagentTool.sourceInfo;
-  if (!subagentSource || subagentSource.origin !== "package" || subagentSource.source !== "npm:pi-subagents") fail(`subagent tool provenance is not isolated npm:pi-subagents: ${JSON.stringify(subagentSource)}`);
+  if (!subagentSource || subagentSource.origin !== "package" || subagentSource.source !== PI_SUBAGENTS_SOURCE) fail(`subagent tool provenance is not exact Git pi-subagents: ${JSON.stringify(subagentSource)}`);
   assertEqual(resolve(subagentSource.path), join(piSubagentsRoot, "index.ts"), "isolated pi-subagents tool source path");
   const subagentCommand = runtime.commands.find((entry) => entry?.name === "subagents") ?? commands.find((entry) => entry?.name === "subagents");
   if (!subagentCommand) fail("isolated Pi did not register pi-subagents /subagents command");
@@ -583,7 +588,7 @@ async function cloneParity(candidate, root, tools, supervisor) {
   const subagents = await installSubagents(target, isolated, tools, supervisor);
   await runCommand(supervisor, tools.pi, ["install", clone], { cwd: target, env: isolated.env, timeoutMs: 120_000, label: "register cloned root as isolated Pi package" });
   const settings = readSettings(isolated.agent);
-  if (!settings.packages.some((entry) => typeof entry === "string" && entry !== "npm:pi-subagents")) fail("isolated settings did not register cloned root package");
+  if (!settings.packages.some((entry) => typeof entry === "string" && entry !== PI_SUBAGENTS_SOURCE)) fail("isolated settings did not register cloned root package");
   const registry = await resourceRegistry(target, isolated.env, clone, subagents.packageRoot, "package", tools, supervisor, root);
   const sessionsUnused = assertIsolatedSessionsUnused(isolated, "clone-parity");
   return { candidateSha, clone, target, isolated: { agent: isolated.agent, sessions: isolated.sessions, home: isolated.home }, sessionsUnused, piSubagents: subagents.packageRoot, npmInstall: shortOutput(`${npm.stdout}\n${npm.stderr}`), npmCommandOmitted: !Object.hasOwn(settings, "npmCommand"), lockfileBeforeInstall, production, registry };

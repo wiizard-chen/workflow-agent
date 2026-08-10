@@ -30,6 +30,8 @@ fi
 EXT_DIR="$AGENT_HOME/extensions"
 WORKFLOW_TS="$EXT_DIR/workflow.ts"
 CACHE_TS="$EXT_DIR/cache.ts"
+PI_SUBAGENTS_PIN="70a141cb32279659c2ea2682f6f0063b085cfa2d"
+PI_SUBAGENTS_SOURCE="git:github.com/wiizard-chen/pi-subagents@${PI_SUBAGENTS_PIN}"
 
 # 校验 extension 存在
 if [[ ! -f "$WORKFLOW_TS" ]]; then
@@ -53,6 +55,62 @@ else
   export PI_SUBAGENT_EXTRA_AGENT_DIRS="$AGENTS_DIR"
 fi
 
+# E17 depends on one exact pi-subagents fork commit. Prefer a checkout that Pi
+# will already autoload from target/user settings; only use explicit -e for a
+# source checkout that is not registered. This prevents duplicate tool
+# registration when the same exact package exists in two physical clones.
+PI_AGENT_HOME="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+TARGET_SETTINGS="$PWD/.pi/settings.json"
+USER_SETTINGS="$PI_AGENT_HOME/settings.json"
+TARGET_PI_SUBAGENTS_ROOT="$PWD/.pi/git/github.com/wiizard-chen/pi-subagents"
+GLOBAL_PI_SUBAGENTS_ROOT="$PI_AGENT_HOME/git/github.com/wiizard-chen/pi-subagents"
+SOURCE_PI_SUBAGENTS_ROOT="$AGENT_HOME/.pi/git/github.com/wiizard-chen/pi-subagents"
+for settings in "$TARGET_SETTINGS" "$USER_SETTINGS"; do
+  [[ -f "$settings" ]] || continue
+  bad_lines="$(grep 'pi-subagents' "$settings" 2>/dev/null | grep -vF "$PI_SUBAGENTS_SOURCE" || true)"
+  if [[ -n "$bad_lines" ]]; then
+    echo "❌ 检测到非 exact pi-subagents source:$settings" >&2
+    echo "   只允许 $PI_SUBAGENTS_SOURCE；运行 bash $AGENT_HOME/scripts/setup.sh。" >&2
+    exit 1
+  fi
+done
+
+PI_SUBAGENTS_ROOT=""
+PI_SUBAGENTS_EXPLICIT=0
+TARGET_REGISTERED=0
+USER_REGISTERED=0
+[[ -f "$TARGET_SETTINGS" ]] && grep -qF "$PI_SUBAGENTS_SOURCE" "$TARGET_SETTINGS" && TARGET_REGISTERED=1
+[[ -f "$USER_SETTINGS" ]] && grep -qF "$PI_SUBAGENTS_SOURCE" "$USER_SETTINGS" && USER_REGISTERED=1
+TARGET_HEAD="$(git -C "$TARGET_PI_SUBAGENTS_ROOT" rev-parse HEAD 2>/dev/null || true)"
+GLOBAL_HEAD="$(git -C "$GLOBAL_PI_SUBAGENTS_ROOT" rev-parse HEAD 2>/dev/null || true)"
+if [[ "$TARGET_REGISTERED" == 1 && "$TARGET_HEAD" != "$PI_SUBAGENTS_PIN" ]]; then
+  echo "❌ target settings 已声明 exact pi-subagents，但 checkout 缺失或漂移:${TARGET_HEAD:-missing}" >&2
+  echo "   在目标 repo 运行 pi install '$PI_SUBAGENTS_SOURCE' -l --approve。" >&2
+  exit 1
+fi
+if [[ "$USER_REGISTERED" == 1 && "$GLOBAL_HEAD" != "$PI_SUBAGENTS_PIN" ]]; then
+  echo "❌ user settings 已声明 exact pi-subagents，但 checkout 缺失或漂移:${GLOBAL_HEAD:-missing}" >&2
+  echo "   运行 bash $AGENT_HOME/scripts/setup.sh 修复后重试。" >&2
+  exit 1
+fi
+if [[ "$TARGET_REGISTERED" == 1 ]]; then
+  PI_SUBAGENTS_ROOT="$TARGET_PI_SUBAGENTS_ROOT"
+elif [[ "$USER_REGISTERED" == 1 ]]; then
+  PI_SUBAGENTS_ROOT="$GLOBAL_PI_SUBAGENTS_ROOT"
+elif [[ "$(git -C "$SOURCE_PI_SUBAGENTS_ROOT" rev-parse HEAD 2>/dev/null || true)" == "$PI_SUBAGENTS_PIN" ]]; then
+  PI_SUBAGENTS_ROOT="$SOURCE_PI_SUBAGENTS_ROOT"
+  PI_SUBAGENTS_EXPLICIT=1
+elif [[ "$(git -C "$GLOBAL_PI_SUBAGENTS_ROOT" rev-parse HEAD 2>/dev/null || true)" == "$PI_SUBAGENTS_PIN" ]]; then
+  PI_SUBAGENTS_ROOT="$GLOBAL_PI_SUBAGENTS_ROOT"
+  PI_SUBAGENTS_EXPLICIT=1
+fi
+if [[ -z "$PI_SUBAGENTS_ROOT" || ! -f "$PI_SUBAGENTS_ROOT/index.ts" ]]; then
+  echo "❌ 缺少 exact pi-subagents checkout:$PI_SUBAGENTS_SOURCE" >&2
+  echo "   在 workflow-agent 仓库运行 bash scripts/setup.sh 后重试。" >&2
+  exit 1
+fi
+export WF_PI_SUBAGENTS_ROOT="$PI_SUBAGENTS_ROOT"
+
 # Test harnesses can pin Pi to a pre-validated absolute executable. In normal
 # use resolve it once here, then reject a non-absolute override rather than
 # silently falling back to a PATH-shadowed binary.
@@ -70,5 +128,9 @@ else
   fi
 fi
 
-# 透传所有参数 $@。cwd 保持当前目录(让 workflow 操作当前仓库)
-exec "$PI_EXECUTABLE" -e "$WORKFLOW_TS" -e "$CACHE_TS" "$@"
+# cwd 保持当前目录(让 workflow 操作当前仓库)。
+if [[ "$PI_SUBAGENTS_EXPLICIT" == 1 ]]; then
+  exec "$PI_EXECUTABLE" -e "$PI_SUBAGENTS_ROOT/index.ts" -e "$WORKFLOW_TS" -e "$CACHE_TS" "$@"
+else
+  exec "$PI_EXECUTABLE" -e "$WORKFLOW_TS" -e "$CACHE_TS" "$@"
+fi

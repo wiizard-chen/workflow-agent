@@ -68,7 +68,7 @@ build 模式时 manager-prompt.md 会注入 active profile 名和每个角色的
 
 ## 前置
 
-- `pi`(v0.81+,`@earendil-works/pi-coding-agent`)、`pi-subagents` 插件(v0.37.2+,`pi install npm:pi-subagents`,来自 [nicobailon/pi-subagents](https://github.com/nicobailon/pi-subagents),提供 `subagent`、capability-ceiling 和 preflight API)、`bd`/`beads`(v1.1.0+)、`git` 已安装。(dev/reviewer 执行层由 pi-subagents 的 subagent 承担,无需额外二进制。)
+- `pi`(v0.81+,`@earendil-works/pi-coding-agent`)、`pi-subagents` A2 fork exact pin `70a141cb32279659c2ea2682f6f0063b085cfa2d`（`git:github.com/wiizard-chen/pi-subagents@70a141cb32279659c2ea2682f6f0063b085cfa2d`，提供 `subagent`、capability-ceiling、preflight 与 public project-pane API）、`bd`/`beads`(v1.1.0+)、`git` 已安装。`scripts/setup.sh` 会移除旧的浮动 `npm:pi-subagents`，避免两个 package 实例同时注册工具。
   ```bash
   brew install beads          # 安装 bd v1.1.0
   ```
@@ -87,7 +87,7 @@ bash scripts/setup.sh
 
 `setup.sh` 会:**幂等地**(已装的跳过,可反复跑):
 
-1. 装 `pi`(npm 全局,`@earendil-works/pi-coding-agent`)、`pi-subagents`(`pi install npm:pi-subagents`)、`beads`(brew)
+1. 装 `pi`(npm 全局,`@earendil-works/pi-coding-agent`)、exact Git-pinned `pi-subagents` fork、`beads`(brew)
 2. 交互式提示输入 `DEEPSEEK_API_KEY` / `GLM5_2_API_KEY`,写入 `~/.zshrc`(已在 zshrc 的跳过;输入不回显)
 3. 把本项目的 skill 装到全局 pi skill 根
 4. 把 `wfpi` 命令写进 `~/.zshrc`(任意目录一键启动 pi + workflow 扩展,见下文「从本地源码加载」)
@@ -122,6 +122,8 @@ wfpi --print "回复 OK"        # 非交互
 wfpi --model "deepseek/..."   # 指定 model
 WF_AGENT_HOME=/path wfpi      # 自定义 workflow-agent 路径
 ```
+
+`wfpi` 会先验证 exact pi-subagents checkout 的 Git HEAD。若目标 repo 或用户 settings 已声明该 package，则只使用 Pi 的正常 package autoload；仅在 settings 未声明而源码 checkout 可用时才显式 `-e` 加载。workflow 的 public API/preflight loader 始终通过 `WF_PI_SUBAGENTS_ROOT` 绑定同一 checkout。任一已声明 checkout 缺失/漂移，或 settings 仍含浮动 `npm:pi-subagents`，`wfpi` 都会 fail closed，并提示重新运行 `scripts/setup.sh`。
 
 `wfpi` 由 `scripts/setup.sh` 自动写入 `~/.zshrc`(见「一键安装」)。不想跑 setup.sh 也可以直接 `source scripts/wfpi.aliases` 或手动 `pi -e ./extensions/workflow.ts -e ./extensions/cache.ts`。
 

@@ -1,7 +1,4 @@
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { loadPinnedPiSubagentsPublicApi } from "./project-pane-api.ts";
 
 const CAPABILITY_REGISTRY_KEY = "pi-subagents.capability-ceiling.v1";
 const PLAN_CEILING_SOURCE = "pi-workflow-plan";
@@ -104,22 +101,7 @@ export function syncSubagentCapabilityCeiling(ctx: any, mode: "plan" | "build" |
 }
 
 async function importPiSubagentsApi(name: "capability-ceiling" | "preflight"): Promise<any> {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const agentHome = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent");
-  const fileName = name === "capability-ceiling" ? "capability-ceiling.ts" : "preflight.ts";
-  const candidates = [
-    `pi-subagents/${name}`,
-    pathToFileURL(path.join(here, "..", "..", ".pi", "npm", "node_modules", "pi-subagents", "src", "api", fileName)).href,
-    pathToFileURL(path.join(agentHome, "npm", "node_modules", "pi-subagents", "src", "api", fileName)).href,
-  ];
-  let lastError: unknown;
-  for (const specifier of candidates) {
-    try {
-      if (specifier.startsWith("file:") && !fs.existsSync(fileURLToPath(specifier))) continue;
-      return await import(specifier);
-    } catch (error) { lastError = error; }
-  }
-  throw new Error(`无法加载 pi-subagents/${name};需要 pi-subagents v0.37.2+:${lastError instanceof Error ? lastError.message : String(lastError)}`);
+  return loadPinnedPiSubagentsPublicApi(name);
 }
 
 /** Resolve the effective builtin exactly as pi-subagents will launch it. */
