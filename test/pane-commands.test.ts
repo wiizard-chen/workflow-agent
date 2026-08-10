@@ -85,6 +85,7 @@ function fixture(): { root: string; worktree: string; api: any; deps: PaneComman
     env: {},
     delay: async () => {},
     readRunState: () => undefined,
+    lifecycleLease: async (_cwd, fn) => await fn(),
   };
   return { root, worktree, api, deps, calls, repoCalls };
 }
@@ -145,26 +146,52 @@ test("build rejects ready tasks without canonical role assignees before creating
 test("status reports worktree, branch, runtime, trust, ready tasks, and latest role run", async () => {
   const f = fixture();
   try {
+    const artifactDir = path.join(f.root, ".pi-workflow-runtime", "epic-one", "runs", "run-1");
+    fs.mkdirSync(artifactDir, { recursive: true });
+    fs.writeFileSync(path.join(artifactDir, "response.json"), JSON.stringify({
+      requestId: "run-1", status: "completed", runId: "child-1", model: "provider/model:high", usage: { turns: 3 },
+    }));
     f.deps.readRunState = () => ({
       schemaVersion: 1, revision: 2, ownerToken: "00000000-0000-4000-8000-000000000001", epicId: "epic-one",
       runId: "run-1", taskId: "task-ready", kind: "dev", agent: "pi-workflow.dev", status: "awaiting-integration",
       worktreePath: f.worktree, repositoryRoot: path.join(f.root, "repo"), baseCommit: "a".repeat(40),
-      artifactDir: path.join(f.root, ".pi-workflow-runtime", "epic-one", "runs", "run-1"), startedAt: "now", updatedAt: "now", childRunId: "child-1",
+      artifactDir, startedAt: "now", updatedAt: "now", childRunId: "child-1",
     });
     const { ctx, notifications } = context(f.root);
     const results = await cmdPaneStatus(ctx, "epic-one", f.deps);
-    assert.equal(results[0].ok, true);
+    assert.equal(results[0].ok, true, results[0].error);
     assert.equal(results[0].paneState, "open");
     assert.equal(results[0].agentStatus, "blocked");
     assert.equal(results[0].trust, "human-verification-required");
     assert.equal(results[0].runId, "run-1");
     assert.equal(results[0].runStatus, "awaiting-integration");
+    assert.equal(results[0].receiptStatus, "completed");
+    assert.equal(results[0].receiptTurns, 3);
     assert.match(notifications.at(-1)!.message, /run:run-1 task=task-ready kind=dev/);
+    assert.match(notifications.at(-1)!.message, /receipt:status=completed child=child-1/);
     assert.match(notifications.at(-1)!.message, /safeToClose=false/);
     assert.match(notifications.at(-1)!.message, /task-ready/);
     assert.doesNotMatch(notifications.at(-1)!.message, /other-epic-task/);
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("close rejects running/paused/partial/integration blockers before public pane idle status", async () => {
+  for (const status of ["running", "paused", "awaiting-integration", "partial-cleanup", "integration-failed"] as const) {
+    const f = fixture();
+    try {
+      f.deps.readRunState = () => ({
+        schemaVersion: 1, revision: 1, ownerToken: "00000000-0000-4000-8000-000000000001", epicId: "epic-one",
+        runId: `run-${status}`, taskId: "task-ready", kind: "dev", agent: "pi-workflow.dev", status,
+        worktreePath: f.worktree, repositoryRoot: path.join(f.root, "repo"), baseCommit: "a".repeat(40),
+        artifactDir: path.join(f.root, "runtime", status), startedAt: "now", updatedAt: "now",
+      });
+      const results = await cmdPaneClose(context(f.root).ctx, "epic-one", f.deps);
+      assert.equal(results[0].ok, false, status);
+      assert.match(results[0].error ?? "", /active run 阻止 pane close/);
+      assert.equal(f.calls.some(([name]) => name === "status" || name === "close"), false, status);
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
   }
 });
 
@@ -182,6 +209,12 @@ test("close is explicit, preflights open verified idle identity, passes requireI
     assert.equal(f.calls.some(([name]) => name === "close"), false);
     assert.equal(fs.existsSync(f.worktree), true);
 
+    f.deps.readRunState = () => ({
+      schemaVersion: 1, revision: 3, ownerToken: "00000000-0000-4000-8000-000000000001", epicId: "epic-one",
+      runId: "terminal-review", taskId: "task-ready", kind: "review", agent: "pi-workflow.reviewer", status: "completed",
+      worktreePath: f.worktree, repositoryRoot: path.join(f.root, "repo"), baseCommit: "a".repeat(40), commitSha: "b".repeat(40),
+      artifactDir: path.join(f.root, "runtime", "terminal-review"), startedAt: "now", updatedAt: "now",
+    });
     f.api.getProjectPaneStatus = async (options: any) => {
       f.calls.push(["status", options]);
       return { ok: true, data: {
@@ -245,4 +278,5 @@ test("build command source contains no role launch or managed fanout path", () =
   assert.doesNotMatch(source, /worktree\s*:\s*true/);
   assert.doesNotMatch(source, /\bsubagent\s*\(/);
   assert.doesNotMatch(source, /\.sendUserMessage\s*\(/);
+  assert.match(source, /cmdPaneClose[\s\S]*deps\.lifecycleLease\(layout\.worktreePath[\s\S]*deps\.readRunState[\s\S]*getProjectPaneStatus[\s\S]*closeProjectPane/);
 });

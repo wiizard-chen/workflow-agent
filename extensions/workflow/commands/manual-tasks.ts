@@ -8,11 +8,12 @@ import { buildV2DevTaskPrompt } from "../dev-contract.ts";
 import { delegateForeground, type DelegationReceipt, type DelegationRequest } from "../delegation-client.ts";
 import {
   createPaneRunState, paneRunBlocksClose, readPaneRunState, resolveCurrentEpicPane,
-  updatePaneRunState, writePaneRunState, type PaneExecutionContext, type PaneRunState,
+  updatePaneRunState, withPaneLifecycleLease, writePaneRunState, type PaneExecutionContext, type PaneRunState,
 } from "../pane-execution.ts";
 import { loadDelegationApi, loadProjectPanesApi, type DelegationPublicApi, type ProjectPanesApi } from "../project-pane-api.ts";
 import { CONFIG, suggestedVerifyCommandRisk, workflowAgentConfig } from "../runtime.ts";
 import { integrateCompletedDevRun, type IntegrationManifest, type TaskIntegrationResult } from "../task-integration.ts";
+import { readPaneVerifyCommand } from "../pane-config.ts";
 
 export const V2_REVIEW_CONTRACT_MARKER = "PI_WORKFLOW_V2_PANE_REVIEW_STRUCTURED_V1";
 
@@ -37,10 +38,11 @@ export interface ManualTaskCommandDeps {
   loadPaneApi(): Promise<ProjectPanesApi>;
   delegate(events: EventBusLike, api: DelegationPublicApi, request: DelegationRequest, options: { timeoutMs: number }): Promise<DelegationReceipt>;
   roleConfig(agent: string): RoleConfig;
-  verifyCommand(): string;
+  verifyCommand(context: PaneExecutionContext): string;
   run(command: string, args: string[]): CommandResult;
   id(): string;
   integrate(context: PaneExecutionContext, state: PaneRunState): TaskIntegrationResult;
+  lifecycleLease<T>(context: PaneExecutionContext, fn: () => Promise<T> | T): Promise<T>;
 }
 
 export interface ManualTaskCommandResult {
@@ -60,11 +62,14 @@ const REVIEW_AGENT = "pi-workflow.reviewer";
 const TERMINAL_SUCCESS = "completed";
 const DEFAULT_TIMEOUT_MS = 30 * 60_000;
 
+const defaultLifecycleLease = <T>(context: PaneExecutionContext, fn: () => Promise<T> | T): Promise<T> =>
+  withPaneLifecycleLease(context, fn);
+
 const defaultBaseDeps = {
   show: (repo: string, id: string) => bd.show(repo, id),
   children: (repo: string, epicId: string) => bd.children(repo, epicId),
   readyTasks: (repo: string) => bd.readyTasks(repo),
-  claim: (repo: string, id: string, agent: string) => bd.claim(repo, id, agent),
+  claim: (repo: string, id: string, agent: string) => bd.claimAssignedRole(repo, id, agent),
   update: (repo: string, id: string, opts: bd.UpdateOpts) => bd.update(repo, id, opts),
   comment: (repo: string, id: string, text: string) => bd.comment(repo, id, text),
   close: (repo: string, id: string, reason?: string) => bd.close(repo, id, reason),
@@ -73,7 +78,7 @@ const defaultBaseDeps = {
   delegate: (events: EventBusLike, api: DelegationPublicApi, request: DelegationRequest, options: { timeoutMs: number }) =>
     delegateForeground(events as any, api, request, options),
   roleConfig: (agent: string) => workflowAgentConfig(agent) as RoleConfig,
-  verifyCommand: () => CONFIG.build.verifyCommand,
+  verifyCommand: (context: PaneExecutionContext) => readPaneVerifyCommand(context) ?? CONFIG.build.verifyCommand,
   run: (command: string, args: string[]) => {
     const result = spawnSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     return { status: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.error?.message ?? result.stderr ?? "" };
@@ -83,6 +88,7 @@ const defaultBaseDeps = {
     comment: (repo, taskId, text) => bd.comment(repo, taskId, text),
     assignReviewer: (repo, taskId) => bd.update(repo, taskId, { status: "open", assignee: "pi-workflow.reviewer" }),
   }),
+  lifecycleLease: defaultLifecycleLease,
 };
 
 function depsWith(events: EventBusLike, overrides: Partial<ManualTaskCommandDeps>): ManualTaskCommandDeps {
@@ -106,7 +112,9 @@ function requireCleanPane(deps: ManualTaskCommandDeps, context: PaneExecutionCon
   if (canonicalCwd !== context.worktreePath) throw new Error(`pane cwd canonical identity mismatch:${canonicalCwd}`);
   const head = runGit(deps, context.worktreePath, ["rev-parse", "HEAD"]);
   if (!/^[0-9a-f]{40}$/.test(head)) throw new Error(`invalid pane HEAD:${head}`);
-  const status = runGit(deps, context.worktreePath, ["status", "--porcelain=v1", "--untracked-files=all"]);
+  const status = runGit(deps, context.worktreePath, [
+    "status", "--porcelain=v1", "--untracked-files=all", "--", ".", ":(exclude).pi-subagents", ":(exclude).pi-subagents/**",
+  ]);
   if (status) throw new Error(`pane worktree 必须 clean 才能启动新 role:\n${status}`);
   return head;
 }
@@ -306,25 +314,32 @@ export async function cmdPaneNext(
     taskId = oneTaskId(args);
     context = resolveCurrentEpicPane(ctx.cwd);
     if (fs.realpathSync(ctx.cwd) !== context.worktreePath) throw new Error(`/wf next 必须在 epic pane root 执行:${context.worktreePath}`);
-    await requireOpenOwnedPane(context, deps);
     const task = requireEpicChild(deps, context, taskId);
     if (task.status !== "open") throw new Error(`${taskId} status 必须是 open,当前 ${task.status}`);
     if (task.assignee !== DEV_AGENT) throw new Error(`${taskId} assignee 必须是 ${DEV_AGENT},当前 ${task.assignee ?? "unassigned"}`);
     if (!deps.readyTasks(context.repositoryRoot).some((issue) => issue.id === taskId)) throw new Error(`${taskId} 当前不是 ready task`);
-    requireNoBlockingRun(context);
-    const baseCommit = requireCleanPane(deps, context);
-    const specPath = requireSpecPath(task, context);
-    const verifyCommand = deps.verifyCommand().trim();
-    const verifyRisk = suggestedVerifyCommandRisk(verifyCommand);
-    if (verifyRisk) throw new Error(`V2 verifyCommand 不安全或未配置:${verifyRisk}`);
-    const runId = deps.id();
-    const artifactDir = prepareArtifactDir(context, runId);
-    state = createPaneRunState(context, { runId, taskId, kind: "dev", agent: DEV_AGENT, baseCommit, artifactDir });
-    writePaneRunState(context, state);
-    if (!deps.claim(context.repositoryRoot, taskId, DEV_AGENT)) {
-      state = updatePaneRunState(context, state, { status: "partial-cleanup", error: "atomic Beads claim failed before delegation" });
-      throw new Error(`${taskId} 原子 claim 失败;未发 delegation request`);
-    }
+    const reservation = await deps.lifecycleLease(context, async () => {
+      await requireOpenOwnedPane(context!, deps);
+      requireNoBlockingRun(context!);
+      const baseCommit = requireCleanPane(deps, context!);
+      const specPath = requireSpecPath(task, context!);
+      const verifyCommand = deps.verifyCommand(context!).trim();
+      const verifyRisk = suggestedVerifyCommandRisk(verifyCommand);
+      if (verifyRisk) throw new Error(`V2 verifyCommand 不安全或未配置:${verifyRisk}`);
+      const runId = deps.id();
+      const artifactDir = prepareArtifactDir(context!, runId);
+      state = createPaneRunState(context!, { runId, taskId: taskId!, kind: "dev", agent: DEV_AGENT, baseCommit, artifactDir });
+      writePaneRunState(context!, state);
+      if (!deps.claim(context!.repositoryRoot, taskId!, DEV_AGENT)) {
+        state = updatePaneRunState(context!, state, { status: "partial-cleanup", error: "atomic Beads claim failed before delegation" });
+        throw new Error(`${taskId} 原子 claim 失败;未发 delegation request`);
+      }
+      return { baseCommit, specPath, verifyCommand, runId, artifactDir };
+    });
+    const { baseCommit, specPath, verifyCommand, runId, artifactDir } = reservation;
+    const reservedState = readPaneRunState(context);
+    if (!reservedState || reservedState.runId !== runId || reservedState.status !== "running") throw new Error(`dev run reservation lost:${runId}`);
+    state = reservedState;
     const role = deps.roleConfig(DEV_AGENT);
     const taskPrompt = buildV2DevTaskPrompt({
       epicId: context.epicId, taskId, expectedCwd: context.worktreePath, baselineSha: baseCommit,
@@ -438,25 +453,32 @@ export async function cmdPaneReview(
     taskId = oneTaskId(args);
     context = resolveCurrentEpicPane(ctx.cwd);
     if (fs.realpathSync(ctx.cwd) !== context.worktreePath) throw new Error(`/wf review 必须在 epic pane root 执行:${context.worktreePath}`);
-    await requireOpenOwnedPane(context, deps);
     const task = requireEpicChild(deps, context, taskId);
     if (task.status !== "open") throw new Error(`${taskId} status 必须是 open,当前 ${task.status}`);
     if (task.assignee !== REVIEW_AGENT) throw new Error(`${taskId} assignee 必须是 ${REVIEW_AGENT},当前 ${task.assignee ?? "unassigned"}`);
     if (!deps.readyTasks(context.repositoryRoot).some((issue) => issue.id === taskId)) throw new Error(`${taskId} 当前不是 ready reviewer task`);
-    const prior = requireNoBlockingRun(context);
-    const head = requireCleanPane(deps, context);
-    const specPath = requireSpecPath(task, context);
-    const { manifest, path: manifestPath } = loadIntegrationManifest(context, taskId, prior);
-    const manifestText = assertIntegrationArtifacts(manifest, manifestPath);
-    if (head !== manifest.commitSha) throw new Error(`review HEAD 与 integration commit 不一致:HEAD=${head},commit=${manifest.commitSha}`);
-    const runId = deps.id();
-    const artifactDir = prepareArtifactDir(context, runId);
-    state = createPaneRunState(context, { runId, taskId, kind: "review", agent: REVIEW_AGENT, baseCommit: manifest.baseCommit, artifactDir });
-    writePaneRunState(context, state);
-    if (!deps.claim(context.repositoryRoot, taskId, REVIEW_AGENT)) {
-      state = updatePaneRunState(context, state, { status: "partial-cleanup", commitSha: manifest.commitSha, error: "atomic reviewer claim failed before delegation" });
-      throw new Error(`${taskId} reviewer 原子 claim 失败;未发 delegation request`);
-    }
+    const reservation = await deps.lifecycleLease(context, async () => {
+      await requireOpenOwnedPane(context!, deps);
+      const prior = requireNoBlockingRun(context!);
+      const head = requireCleanPane(deps, context!);
+      const specPath = requireSpecPath(task, context!);
+      const { manifest, path: manifestPath } = loadIntegrationManifest(context!, taskId!, prior);
+      const manifestText = assertIntegrationArtifacts(manifest, manifestPath);
+      if (head !== manifest.commitSha) throw new Error(`review HEAD 与 integration commit 不一致:HEAD=${head},commit=${manifest.commitSha}`);
+      const runId = deps.id();
+      const artifactDir = prepareArtifactDir(context!, runId);
+      state = createPaneRunState(context!, { runId, taskId: taskId!, kind: "review", agent: REVIEW_AGENT, baseCommit: manifest.baseCommit, artifactDir });
+      writePaneRunState(context!, state);
+      if (!deps.claim(context!.repositoryRoot, taskId!, REVIEW_AGENT)) {
+        state = updatePaneRunState(context!, state, { status: "partial-cleanup", commitSha: manifest.commitSha, error: "atomic reviewer claim failed before delegation" });
+        throw new Error(`${taskId} reviewer 原子 claim 失败;未发 delegation request`);
+      }
+      return { manifest, manifestPath, manifestText, specPath, runId, artifactDir };
+    });
+    const { manifest, manifestPath, manifestText, specPath, runId, artifactDir } = reservation;
+    const reservedState = readPaneRunState(context);
+    if (!reservedState || reservedState.runId !== runId || reservedState.status !== "running") throw new Error(`review run reservation lost:${runId}`);
+    state = reservedState;
     const role = deps.roleConfig(REVIEW_AGENT);
     const request = buildRequest({
       runId, kind: "review", agent: REVIEW_AGENT,

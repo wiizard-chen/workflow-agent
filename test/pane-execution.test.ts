@@ -11,6 +11,7 @@ import {
   readPaneRunState,
   resolveCurrentEpicPane,
   updatePaneRunState,
+  withPaneLifecycleLease,
   writePaneRunState,
 } from "../extensions/workflow/pane-execution.ts";
 
@@ -91,6 +92,23 @@ test("atomically persists strict run state and classifies close blockers", () =>
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
   }
+});
+
+test("lifecycle lease serializes close against run reservation and cannot be stolen", async () => {
+  const f = repoFixture();
+  try {
+    const worktree = ensureEpicWorktree(f.repo, "epic-lease");
+    const context = resolveCurrentEpicPane(worktree.worktreePath);
+    let release!: () => void;
+    const held = withPaneLifecycleLease(context, () => new Promise<void>((resolve) => { release = resolve; }));
+    const leasePath = path.join(context.runtimeRoot, "lifecycle.lock");
+    while (!fs.existsSync(leasePath)) await new Promise((resolve) => setTimeout(resolve, 5));
+    await assert.rejects(withPaneLifecycleLease(context, async () => {}), /already reserved/);
+    assert.equal(fs.existsSync(leasePath), true, "failed contender must not remove the live lifecycle lease");
+    release();
+    await held;
+    assert.equal(fs.existsSync(leasePath), false);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
 test("rejects symlink-redirection of the external runtime root", () => {

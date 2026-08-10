@@ -27,6 +27,7 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   claim,
+  claimAssignedRole,
   close,
   comment,
   create,
@@ -187,6 +188,10 @@ console.log("bd.ts — BdExec argv correctness:");
   const fakeExec: BdExec = (): BdExecResult => ({ code: 1, stdout: "", stderr: "already claimed" });
   const ok = claim("/repo", "bd-6", "manager-req-1", fakeExec);
   check("claim() returns false (not throw) on non-zero exit", ok === false);
+  const roleCalls: string[][] = [];
+  const roleExec: BdExec = (_repo, args): BdExecResult => { roleCalls.push(args); return { code: 0, stdout: "", stderr: "" }; };
+  check("claimAssignedRole() atomically transitions a pre-assigned role", claimAssignedRole("/repo", "bd-role", "pi-workflow.dev", roleExec));
+  check("claimAssignedRole() uses one status+assignee update", roleCalls[0]?.join(" ") === "update bd-role --status in_progress --assignee pi-workflow.dev");
 }
 
 {
@@ -816,7 +821,7 @@ console.log("\nregression guards — P0/P1 fixes stay wired:");
     && /需求歧义、PRD\/架构冲突/.test(mgrPrompt)
     && /maxReviewerAutoFixes:\s*3/.test(src)
     && /sameIssueStopAfter:\s*2/.test(src));
-  check("/wf verify without args uses AI suggestion plus explicit user confirmation", /case "verify": await cmdVerify/.test(src)
+  check("/wf verify without args uses AI suggestion plus explicit user confirmation", /case "verify":[\s\S]*if \(!wf\) cmdPaneVerify\(ctx, rest\);[\s\S]*else await cmdVerify/.test(src)
     && /采用 AI 建议的验证命令/.test(src)
     && /verify-command-suggestion\.json/.test(src)
     && /suggestedVerifyCommandRisk/.test(src));

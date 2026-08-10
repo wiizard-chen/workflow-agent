@@ -561,12 +561,17 @@ async function localSource(candidate, root, tools, supervisor) {
   const isolated = makeIsolatedEnv(root, tools);
   const target = await makeTargetRepository(root, isolated, tools, supervisor);
   const subagents = await installSubagents(target, isolated, tools, supervisor);
+  await runCommand(supervisor, tools.pi, ["install", candidate], { cwd: target, env: isolated.env, timeoutMs: 120_000, label: "register local source as isolated user Pi package" });
+  const registered = readSettings(isolated.agent);
+  if (!registered.packages.some((entry) => typeof entry === "string" && resolve(isolated.agent, entry) === candidate)) {
+    fail("isolated settings did not register the local pi-workflow source as an unfiltered string package");
+  }
   const wfpi = join(candidate, "scripts", "wfpi");
   assertFile(wfpi, "local-source wfpi launcher");
   // The launcher receives a validated absolute Pi executable and has no reason
   // to fall back to PATH. This exercises its actual source mode behavior.
   const localEnv = { ...isolated.env, WF_AGENT_HOME: candidate, WF_PI_EXECUTABLE: tools.pi };
-  const registry = await resourceRegistry(target, localEnv, candidate, subagents.packageRoot, "user", tools, supervisor, root, wfpi);
+  const registry = await resourceRegistry(target, localEnv, candidate, subagents.packageRoot, "package", tools, supervisor, root, wfpi);
   const sessionsUnused = assertIsolatedSessionsUnused(isolated, "local-source");
   return { target, isolated: { agent: isolated.agent, sessions: isolated.sessions, home: isolated.home }, sessionsUnused, piSubagents: subagents.packageRoot, registry, npmCommandOmitted: !Object.hasOwn(readSettings(isolated.agent), "npmCommand") };
 }

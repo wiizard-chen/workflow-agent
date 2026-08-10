@@ -10,7 +10,7 @@ import { syncSubagentCapabilityCeiling, validateAdvisoryLaunchContract } from ".
 import {
   cmdAbort, cmdAnalyze, cmdBug, cmdDone, cmdExecute, cmdNew, cmdPlan,
   cmdPrd, cmdResearch, cmdOracle, cmdResume, cmdStatus, cmdTask, cmdVerify,
-  cmdPaneBuild, cmdPaneStatus, cmdPaneClose, cmdPaneNext, cmdPaneReview,
+  cmdPaneBuild, cmdPaneStatus, cmdPaneClose, cmdPaneNext, cmdPaneReview, cmdPaneVerify,
   confirmAndSaveSuggestedVerifyCommand,
 } from "./commands.ts";
 import {
@@ -306,7 +306,11 @@ export default function workflowExtension(pi: ExtensionAPI): void {
           case "done": cmdDone(pi, ctx); break;
           case "abort": await cmdAbort(pi, ctx); break;
           case "execute": await cmdExecute(pi, ctx, rest); break;
-          case "verify": await cmdVerify(pi, ctx, rest); break;
+          case "verify": {
+            if (!wf) cmdPaneVerify(ctx, rest);
+            else await cmdVerify(pi, ctx, rest);
+            break;
+          }
           default:
             ctx.ui.notify([
               "workflow 两模式:plan(讨论/PRD,代码只读) / build(manager 代码只读,委派执行)。无 active epic 时是普通 Pi。",
@@ -329,7 +333,7 @@ export default function workflowExtension(pi: ExtensionAPI): void {
               "/wf abort               回滚到 execute baseline,task reopen,回到 plan",
               "/wf bug <描述>          在当前 epic 创建 bug",
               "/wf task <描述>         在当前 epic 创建 task",
-              "/wf verify [cmd]        无参数由 AI 建议并确认写入；带参数直接设置",
+              "/wf verify [cmd]        epic pane 中保存/显示安全 verify command；V1 active workflow 保持原确认流程",
             ].join("\n"), "info");
         }
       },

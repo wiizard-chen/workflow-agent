@@ -40,7 +40,7 @@ export function buildV2DevTaskPrompt(input: V2DevTaskPromptInput): string {
     `- specPath: ${specPath}`,
     `- artifactBoundary: ${artifactBoundary}`,
     `- verifyCommand: ${verifyCommand}`,
-    "Implement only this task in expectedCwd. Read specPath before editing. Do not write under artifactBoundary; it is owned by the workflow controller.",
+    "Implement only this task in expectedCwd. Read specPath before editing. Do not write under .workflow, .beads, .pi-subagents, or artifactBoundary; those are owned by the workflow controller.",
     "Before your first write, prove the canonical cwd and HEAD exactly match expectedCwd and baselineSha. Stop without modifying files if either differs.",
     "Do not stage, commit, reset, clean, checkout, switch, restore, stash, merge, rebase, cherry-pick, or amend. Return the V2 structured result as your final response; commitSha must be null.",
     ...(retry.length > 0 ? ["Mandatory retry feedback:", ...retry.map((line) => `- ${line}`)] : []),

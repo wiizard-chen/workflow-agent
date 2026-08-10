@@ -24,7 +24,8 @@ test("V2 marker contract overrides V1 and forbids Git/index cleanup mutations", 
     assert.ok(devPrompt.includes(command), `missing V2 prohibition for ${command}`);
   }
   assert.match(devPrompt, /"commitSha": null/);
-  assert.match(devPrompt, /不得漏掉 untracked 文件/);
+  assert.match(devPrompt, /不得漏掉 task 的 untracked 文件/);
+  assert.match(devPrompt, /不得包含 controller-owned `\.pi-subagents`/);
   assert.match(devPrompt, /包含且仅包含这些字段:`mode`, `taskId`, `baselineSha`, `workingTreeHead`/);
   assert.match(devPrompt, /额外 `summary` 字段、stage 或 commit 都是合同失败/);
 });

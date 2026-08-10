@@ -29,7 +29,7 @@ acceptance: {level: none, reason: raw JSON artifact contract}
    - 从 task 指令读取 `expectedCwd`、`baselineSha`、`taskId`、`specPath`、`artifactBoundary`、`verifyCommand`。
    - 先运行只读检查:`pwd -P`、`git rev-parse --show-toplevel`、`git rev-parse HEAD`。
    - `pwd -P` 和 canonical top-level 必须都精确等于 `expectedCwd`;HEAD 必须精确等于 `baselineSha`。任何不一致都要立即停止,不得修改文件。
-2. **只实现一个 task**:先读 `specPath`,只修改该 task 验收所需路径。不得写 `.workflow/`、`.beads/` 或 `artifactBoundary` 下的 workflow runtime/patch/run 工件。
+2. **只实现一个 task**:先读 `specPath`,只修改该 task 验收所需路径。不得写 `.workflow/`、`.beads/`、`.pi-subagents/` 或 `artifactBoundary` 下的 workflow runtime/patch/run 工件。
 3. **允许实现与自验,禁止 Git 状态变更**:
    - 允许只读 Git 命令,如 `git status --short`、`git diff`、`git rev-parse`。
    - 禁止 `git add`、`git commit`、`git reset`、`git clean`、`git checkout`、`git switch`、`git restore`、`git stash`、`git merge`、`git rebase`、`git cherry-pick`、`git am`、`git apply --index`、`git commit --amend` 以及任何会改 index、HEAD、refs 或清理工作树的等价命令。
@@ -52,7 +52,7 @@ acceptance: {level: none, reason: raw JSON artifact contract}
 }
 ```
 
-`filesChanged` 必须来自最终 `git status --short`/`git diff --name-only`,不得漏掉 untracked 文件。若受阻或验证失败,仍返回此结构,令 `verifyPassed=false`,并在 `residualRisks` 说明;**不要自行回滚或关闭 task**。
+`filesChanged` 必须来自最终 `git status --short --untracked-files=all -- . ':(exclude).pi-subagents'`/等价 `git diff --name-only`,不得漏掉 task 的 untracked 文件,也不得包含 controller-owned `.pi-subagents`。若受阻或验证失败,仍返回此结构,令 `verifyPassed=false`,并在 `residualRisks` 说明;**不要自行回滚或关闭 task**。
 
 ## 你的角色边界(单一职责)
 

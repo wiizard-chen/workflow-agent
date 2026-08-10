@@ -4,3 +4,4 @@ export { cmdBug, cmdTask } from "./commands/issues.ts";
 export { cmdExecute, cmdAbort, loadManagerPrompt } from "./commands/build.ts";
 export { cmdPaneBuild, cmdPaneStatus, cmdPaneClose, paneRuntimePreflight, parseEpicIds } from "./commands/panes.ts";
 export { cmdPaneNext, cmdPaneReview, V2_REVIEW_CONTRACT_MARKER } from "./commands/manual-tasks.ts";
+export { cmdPaneVerify } from "./pane-config.ts";

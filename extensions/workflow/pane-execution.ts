@@ -298,6 +298,32 @@ export function writePaneRunState(context: PaneExecutionContext, state: PaneRunS
   });
 }
 
+export async function withPaneLifecycleLease<T>(
+  context: PaneExecutionContext,
+  fn: () => Promise<T> | T,
+): Promise<T> {
+  assertContext(context);
+  assertRuntimeDirectorySafe(context);
+  const leasePath = path.join(context.runtimeRoot, "lifecycle.lock");
+  let handle: number | undefined;
+  let acquired = false;
+  try {
+    handle = fs.openSync(leasePath,
+      fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+    acquired = true;
+    fs.writeFileSync(handle, `${process.pid}\n`);
+    return await fn();
+  } catch (error) {
+    if (!acquired && (error as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new PaneExecutionError("PANE_LIFECYCLE_LOCKED", `Pane lifecycle is already reserved:${leasePath}`);
+    }
+    throw error;
+  } finally {
+    if (handle !== undefined) fs.closeSync(handle);
+    if (acquired) fs.rmSync(leasePath, { force: true });
+  }
+}
+
 export function paneRunBlocksClose(state: PaneRunState | undefined): boolean {
   return !!state && ["running", "paused", "awaiting-integration", "partial-cleanup", "integration-failed"].includes(state.status);
 }

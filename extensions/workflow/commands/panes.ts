@@ -1,9 +1,10 @@
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as path from "node:path";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import * as bd from "../../bd.ts";
 import { ensureEpicWorktree, listEpicWorktrees, resolveEpicWorktreeLayout, type EnsureEpicWorktreeResult } from "../epic-worktrees.ts";
-import { readPaneRunState, resolveCurrentEpicPane, type PaneRunState } from "../pane-execution.ts";
+import { paneRunBlocksClose, readPaneRunState, resolveCurrentEpicPane, withPaneLifecycleLease, type PaneRunState } from "../pane-execution.ts";
 import { loadProjectPanesApi } from "../project-pane-api.ts";
 
 export const TESTED_PI_VERSION = "0.84.1";
@@ -36,6 +37,7 @@ export interface PaneCommandDeps {
   env: NodeJS.ProcessEnv;
   delay(ms: number): Promise<void>;
   readRunState(cwd: string): PaneRunState | undefined;
+  lifecycleLease<T>(cwd: string, fn: () => Promise<T> | T): Promise<T>;
 }
 
 export interface EpicPaneCommandResult {
@@ -55,6 +57,10 @@ export interface EpicPaneCommandResult {
   runStatus?: string;
   runAgent?: string;
   runArtifactDir?: string;
+  receiptStatus?: string;
+  receiptChildRunId?: string;
+  receiptModel?: string;
+  receiptTurns?: number;
 }
 
 const defaultDeps: PaneCommandDeps = {
@@ -76,6 +82,7 @@ const defaultDeps: PaneCommandDeps = {
   env: process.env,
   delay: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   readRunState: (cwd) => readPaneRunState(resolveCurrentEpicPane(cwd)),
+  lifecycleLease: (cwd, fn) => withPaneLifecycleLease(resolveCurrentEpicPane(cwd), fn),
 };
 
 function mergedDeps(overrides: Partial<PaneCommandDeps> = {}): PaneCommandDeps {
@@ -224,6 +231,28 @@ export async function cmdPaneBuild(ctx: ExtensionCommandContext, args: string, o
   return results;
 }
 
+function readLatestReceipt(run: PaneRunState | undefined): { status: string; childRunId?: string; model?: string; turns?: number } | undefined {
+  if (!run) return undefined;
+  const file = path.join(run.artifactDir, "response.json");
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("not a regular receipt");
+    const value = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!value || typeof value !== "object" || Array.isArray(value) || value.requestId !== run.runId || typeof value.status !== "string") {
+      throw new Error("receipt identity mismatch");
+    }
+    return {
+      status: value.status,
+      childRunId: typeof value.runId === "string" ? value.runId : undefined,
+      model: typeof value.model === "string" ? value.model : undefined,
+      turns: Number.isInteger(value.usage?.turns) ? value.usage.turns : undefined,
+    };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new Error(`invalid run receipt:${file}:${(error as Error).message}`);
+  }
+}
+
 async function statusForEpic(repo: string, epicId: string, api: PaneApi, deps: PaneCommandDeps): Promise<EpicPaneCommandResult> {
   const layout = deps.resolveLayout(repo, epicId);
   const repositoryRoot = layout.repositoryRoot;
@@ -240,13 +269,18 @@ async function statusForEpic(repo: string, epicId: string, api: PaneApi, deps: P
   const status = await api.getProjectPaneStatus({ cwd: layout.worktreePath });
   if (!status?.ok) throw new Error(publicError(status));
   const run = deps.readRunState(layout.worktreePath);
+  const receipt = readLatestReceipt(run);
   const runLine = run
     ? `  run:${run.runId} task=${run.taskId} kind=${run.kind} agent=${run.agent} status=${run.status} child=${run.childRunId ?? "pending"} artifact=${run.artifactDir}`
     : "  run:(none)";
+  const receiptLine = receipt
+    ? `  receipt:status=${receipt.status} child=${receipt.childRunId ?? "missing"} model=${receipt.model ?? "missing"} turns=${receipt.turns ?? "unknown"}`
+    : "  receipt:(none)";
   return {
     epicId, ok: true, paneState: status.data.state, branch: layout.branch, worktreePath: layout.worktreePath,
     agentStatus: status.data.runtime?.agentStatus, trust: status.data.trust, readyTaskIds: tasks.map((task) => task.id),
     runId: run?.runId, runTaskId: run?.taskId, runKind: run?.kind, runStatus: run?.status, runAgent: run?.agent, runArtifactDir: run?.artifactDir,
+    receiptStatus: receipt?.status, receiptChildRunId: receipt?.childRunId, receiptModel: receipt?.model, receiptTurns: receipt?.turns,
     summary: [
       `● ${epicId} ${epic.title}`,
       `  worktree:${layout.worktreePath}`,
@@ -254,6 +288,7 @@ async function statusForEpic(repo: string, epicId: string, api: PaneApi, deps: P
       `  pane:${status.data.state} ownership=${status.data.ownership} safeToClose=${status.data.safeToClose} agent=${status.data.runtime?.agentStatus ?? "unknown"}`,
       `  trust:${status.data.trust}`,
       runLine,
+      receiptLine,
       ...readyLines(tasks),
     ].join("\n"),
   };
@@ -296,20 +331,27 @@ export async function cmdPaneClose(ctx: ExtensionCommandContext, args: string, o
       const epic = requireEpic(deps, repositoryRoot, epicId, true);
       const owned = deps.listWorktrees(repositoryRoot).find((record) => record.owned && record.epicId === epicId);
       if (!owned || !fs.existsSync(layout.worktreePath)) throw new Error(`owned epic worktree 不存在:${layout.worktreePath}`);
-      const before = await api.getProjectPaneStatus({ cwd: layout.worktreePath });
-      if (!before?.ok) throw new Error(publicError(before));
-      if (before.data.state !== "open" || before.data.ownership !== "verified" || before.data.safeToClose !== true || before.data.runtime?.agentStatus !== "idle") {
-        throw new Error(`pane close precondition 失败:state=${before.data.state},ownership=${before.data.ownership},safeToClose=${before.data.safeToClose},agent=${before.data.runtime?.agentStatus ?? "unknown"}`);
-      }
-      const paneId = assertPaneIdentity(before.data, layout.worktreePath);
-      const closed = await api.closeProjectPane({ cwd: layout.worktreePath, requireIdle: true });
-      if (!closed?.ok) throw new Error(publicError(closed));
-      if (closed.data?.disposition !== "closed" || closed.data?.binding?.paneId !== paneId) {
-        throw new Error(`pane close postcondition 失败:disposition=${closed.data?.disposition ?? "missing"},pane=${closed.data?.binding?.paneId ?? "missing"}`);
-      }
+      const closeReceipt = await deps.lifecycleLease(layout.worktreePath, async () => {
+        const run = deps.readRunState(layout.worktreePath);
+        if (paneRunBlocksClose(run)) {
+          throw new Error(`active run 阻止 pane close:run=${run!.runId},task=${run!.taskId},kind=${run!.kind},status=${run!.status},artifact=${run!.artifactDir}`);
+        }
+        const before = await api.getProjectPaneStatus({ cwd: layout.worktreePath });
+        if (!before?.ok) throw new Error(publicError(before));
+        if (before.data.state !== "open" || before.data.ownership !== "verified" || before.data.safeToClose !== true || before.data.runtime?.agentStatus !== "idle") {
+          throw new Error(`pane close precondition 失败:state=${before.data.state},ownership=${before.data.ownership},safeToClose=${before.data.safeToClose},agent=${before.data.runtime?.agentStatus ?? "unknown"}`);
+        }
+        const paneId = assertPaneIdentity(before.data, layout.worktreePath);
+        const closed = await api.closeProjectPane({ cwd: layout.worktreePath, requireIdle: true });
+        if (!closed?.ok) throw new Error(publicError(closed));
+        if (closed.data?.disposition !== "closed" || closed.data?.binding?.paneId !== paneId) {
+          throw new Error(`pane close postcondition 失败:disposition=${closed.data?.disposition ?? "missing"},pane=${closed.data?.binding?.paneId ?? "missing"}`);
+        }
+        return closed;
+      });
       results.push({
         epicId, ok: true, paneState: "closed", branch: layout.branch, worktreePath: layout.worktreePath,
-        summary: [`✓ ${epicId} ${epic.title}`, `  pane:${closed.data.disposition}`, `  worktree:preserved ${layout.worktreePath}`, `  branch:preserved ${layout.branch}`].join("\n"),
+        summary: [`✓ ${epicId} ${epic.title}`, `  pane:${closeReceipt.data.disposition}`, `  worktree:preserved ${layout.worktreePath}`, `  branch:preserved ${layout.branch}`].join("\n"),
       });
     } catch (error) {
       results.push({ epicId, ok: false, error: (error as Error).message, summary: `✗ ${epicId}: ${(error as Error).message}\n  close fail-closed;worktree/branch 未修改。` });

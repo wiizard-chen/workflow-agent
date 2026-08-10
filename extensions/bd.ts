@@ -257,6 +257,17 @@ export function claim(repo: string, id: string, agent: string, exec: BdExec = de
   return r.code === 0;
 }
 
+/**
+ * Atomically transition a task that is already pre-assigned to a canonical
+ * role into in_progress. Beads `--claim` rejects an issue already assigned to
+ * that same role, so V2 role routing uses one transactional update command
+ * after the external pane-run CAS has acquired the single-run lease.
+ */
+export function claimAssignedRole(repo: string, id: string, agent: string, exec: BdExec = defaultBdExec): boolean {
+  const r = exec(repo, ["update", id, "--status", "in_progress", "--assignee", agent]);
+  return r.code === 0;
+}
+
 /** Assign an issue to an agent (shorthand for update --assignee). */
 export function assign(repo: string, id: string, agent: string, exec: BdExec = defaultBdExec): void {
   requireOk(exec(repo, ["assign", id, agent]), "assign");

@@ -9,7 +9,7 @@ import type * as bd from "../extensions/bd.ts";
 import { cmdPaneNext, cmdPaneReview, type ManualTaskCommandDeps } from "../extensions/workflow/commands/manual-tasks.ts";
 import type { DelegationReceipt, DelegationRequest } from "../extensions/workflow/delegation-client.ts";
 import { ensureEpicWorktree } from "../extensions/workflow/epic-worktrees.ts";
-import { createPaneRunState, readPaneRunState, resolveCurrentEpicPane, updatePaneRunState, writePaneRunState } from "../extensions/workflow/pane-execution.ts";
+import { createPaneRunState, readPaneRunState, resolveCurrentEpicPane, updatePaneRunState, withPaneLifecycleLease, writePaneRunState } from "../extensions/workflow/pane-execution.ts";
 import type { DelegationPublicApi, ProjectPanesApi } from "../extensions/workflow/project-pane-api.ts";
 
 function git(cwd: string, ...args: string[]): string {
@@ -126,6 +126,8 @@ test("/wf next validates, claims once, sends one structured foreground dev reque
   try {
     const taskId = `${f.epicId}.1`;
     const task = issue({ id: taskId, status: "open", assignee: "pi-workflow.dev", notes: `规格文件:${f.spec}` });
+    fs.mkdirSync(path.join(f.worktree.worktreePath, ".pi-subagents", "project-panes"), { recursive: true });
+    fs.writeFileSync(path.join(f.worktree.worktreePath, ".pi-subagents", "project-panes", "herdr.json"), "{}\n");
     const calls: Record<string, number> = {};
     const comments: string[] = [];
     const seen: DelegationRequest[] = [];
@@ -216,6 +218,60 @@ test("/wf next persists interrupted terminal receipts as recoverable partial-cle
     assert.ok(fs.existsSync(path.join(state!.artifactDir, "response.json")));
     assert.equal(fs.readFileSync(path.join(f.worktree.worktreePath, "partial-from-interrupted-dev.txt"), "utf8"), "preserve me\n");
     assert.match(state?.error ?? "", /status=interrupted/);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("/wf next cannot reserve a run while pane close owns the lifecycle lease", async () => {
+  const f = fixture("epic-lifecycle-contention");
+  try {
+    const taskId = `${f.epicId}.1`;
+    const task = issue({ id: taskId, status: "open", assignee: "pi-workflow.dev", notes: `规格文件:${f.spec}` });
+    const calls: Record<string, number> = {};
+    const context = resolveCurrentEpicPane(f.worktree.worktreePath);
+    let release!: () => void;
+    const held = withPaneLifecycleLease(context, () => new Promise<void>((resolve) => { release = resolve; }));
+    const leasePath = path.join(context.runtimeRoot, "lifecycle.lock");
+    while (!fs.existsSync(leasePath)) await new Promise((resolve) => setTimeout(resolve, 5));
+    const overrides = baseOverrides({
+      task, cwd: f.worktree.worktreePath, calls,
+      delegate: async () => { calls.delegate = (calls.delegate ?? 0) + 1; throw new Error("must not launch"); },
+    });
+    const result = await cmdPaneNext(ctx(f.worktree.worktreePath).value, taskId, overrides.events!, overrides);
+    assert.equal(result.ok, false);
+    assert.match(result.error ?? "", /lifecycle is already reserved/);
+    assert.equal(calls.claim ?? 0, 0);
+    assert.equal(calls.delegate ?? 0, 0);
+    assert.equal(fs.existsSync(leasePath), true);
+    release();
+    await held;
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("/wf next revalidates pane ownership inside lifecycle lease when close wins", async () => {
+  const f = fixture("epic-close-wins");
+  try {
+    const taskId = `${f.epicId}.1`;
+    const task = issue({ id: taskId, status: "open", assignee: "pi-workflow.dev", notes: `规格文件:${f.spec}` });
+    const calls: Record<string, number> = {};
+    let closeWon = false;
+    const closedApi = paneApi(f.worktree.worktreePath);
+    closedApi.getProjectPaneStatus = async () => ({ ok: true, data: {
+      apiVersion: 1, projectRoot: f.worktree.worktreePath, bindingPath: path.join(f.worktree.worktreePath, ".binding"),
+      trust: "human-verification-required", state: "absent", ownership: "unknown", safeToClose: false,
+    } });
+    const overrides = baseOverrides({
+      task, cwd: f.worktree.worktreePath, calls,
+      delegate: async () => { calls.delegate = (calls.delegate ?? 0) + 1; throw new Error("must not launch"); },
+    });
+    overrides.lifecycleLease = async <T>(_context: any, fn: () => Promise<T> | T): Promise<T> => { closeWon = true; return await fn(); };
+    overrides.loadPaneApi = async () => closedApi;
+    const result = await cmdPaneNext(ctx(f.worktree.worktreePath).value, taskId, overrides.events!, overrides);
+    assert.equal(closeWon, true);
+    assert.equal(result.ok, false);
+    assert.match(result.error ?? "", /verified owned open epic pane/);
+    assert.equal(calls.claim ?? 0, 0);
+    assert.equal(calls.delegate ?? 0, 0);
+    assert.equal(readPaneRunState(resolveCurrentEpicPane(f.worktree.worktreePath)), undefined);
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
