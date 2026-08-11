@@ -6,6 +6,7 @@ import * as bd from "../../bd.ts";
 import { ensureEpicWorktree, listEpicWorktrees, resolveEpicWorktreeLayout, type EnsureEpicWorktreeResult } from "../epic-worktrees.ts";
 import { paneRunBlocksClose, readPaneRunState, resolveCurrentEpicPane, withPaneLifecycleLease, type PaneRunState } from "../pane-execution.ts";
 import { loadProjectPanesApi } from "../project-pane-api.ts";
+import { readDeliveryManifest, validateDeliveryBinding, type DeliveryBindingInspection, type DeliveryManifest } from "../delivery.ts";
 
 export const TESTED_PI_VERSION = "0.84.1";
 export const TESTED_HERDR_VERSION = "0.8.0";
@@ -38,6 +39,8 @@ export interface PaneCommandDeps {
   delay(ms: number): Promise<void>;
   readRunState(cwd: string): PaneRunState | undefined;
   lifecycleLease<T>(cwd: string, fn: () => Promise<T> | T): Promise<T>;
+  readDeliveryManifest(layout: ReturnType<typeof resolveEpicWorktreeLayout>): DeliveryManifest | undefined;
+  gitHead(repo: string): string | undefined;
 }
 
 export interface EpicPaneCommandResult {
@@ -61,6 +64,12 @@ export interface EpicPaneCommandResult {
   receiptChildRunId?: string;
   receiptModel?: string;
   receiptTurns?: number;
+  deliveryStatus?: string;
+  deliveryBaseline?: string;
+  deliveryPrdSha256?: string;
+  deliverySplitSha256?: string;
+  deliveryClosedTaskCount?: number;
+  deliveryTotalTaskCount?: number;
 }
 
 const defaultDeps: PaneCommandDeps = {
@@ -83,6 +92,11 @@ const defaultDeps: PaneCommandDeps = {
   delay: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   readRunState: (cwd) => readPaneRunState(resolveCurrentEpicPane(cwd)),
   lifecycleLease: (cwd, fn) => withPaneLifecycleLease(resolveCurrentEpicPane(cwd), fn),
+  readDeliveryManifest: (layout) => readDeliveryManifest(path.join(layout.worktreeBase, ".pi-workflow-runtime", layout.epicId, "delivery.json")),
+  gitHead: (repo) => {
+    const result = spawnSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    return result.status === 0 ? (result.stdout ?? "").trim() : undefined;
+  },
 };
 
 function mergedDeps(overrides: Partial<PaneCommandDeps> = {}): PaneCommandDeps {
@@ -146,6 +160,19 @@ function readyLines(tasks: bd.BdIssue[]): string[] {
   });
 }
 
+function inspectDelivery(deps: PaneCommandDeps, layout: ReturnType<typeof resolveEpicWorktreeLayout>, children: bd.BdIssue[], worktreeHead?: string): DeliveryBindingInspection | undefined {
+  const manifest = deps.readDeliveryManifest(layout);
+  if (!manifest) return undefined;
+  return validateDeliveryBinding({
+    manifest,
+    layout,
+    repositoryRoot: layout.repositoryRoot,
+    children,
+    head: deps.gitHead(layout.repositoryRoot),
+    worktreeHead,
+  });
+}
+
 function publicError(result: any): string {
   if (result?.error) return `${result.error.code}: ${result.error.message}`;
   return "unknown project-pane API error";
@@ -196,8 +223,20 @@ export async function cmdPaneBuild(ctx: ExtensionCommandContext, args: string, o
       const layout = deps.resolveLayout(ctx.cwd, epicId);
       const repositoryRoot = layout.repositoryRoot;
       const epic = requireEpic(deps, repositoryRoot, epicId, false);
+      const children = deps.children(repositoryRoot, epicId);
       const tasks = readyForEpic(deps, repositoryRoot, epicId);
+      // A manifest is an opt-in identity contract. Keep manual E17/E31 epics
+      // on the old path, but never ignore a present malformed/drifted receipt.
+      const delivery = inspectDelivery(deps, layout, children);
       const worktree = deps.ensureWorktree(repositoryRoot, epicId);
+      const boundDelivery = delivery
+        ? (() => {
+          if (worktree.branch !== layout.branch || path.resolve(worktree.worktreePath) !== path.resolve(layout.worktreePath) || path.resolve(worktree.repositoryRoot) !== path.resolve(layout.repositoryRoot)) {
+            throw new Error(`delivery worktree identity drift:expected=${layout.worktreePath}/${layout.branch},actual=${worktree.worktreePath}/${worktree.branch}`);
+          }
+          return inspectDelivery(deps, layout, children, worktree.head);
+        })()
+        : undefined;
       const opened = await api.openProjectPane({ cwd: worktree.worktreePath, focus: true });
       if (!opened?.ok) throw new Error(publicError(opened));
       const openedHerdrVersion = versionFrom(opened.data?.binding?.herdrVersion ?? "");
@@ -216,12 +255,24 @@ export async function cmdPaneBuild(ctx: ExtensionCommandContext, args: string, o
         `  branch:${worktree.branch}`,
         `  pane:${paneId} state=open agent=${status.data.runtime?.agentStatus ?? "unknown"}`,
         `  trust:${status.data.trust} — 请在可见 pane 中人工确认 Trust/提示；本命令不会启动 role。`,
+        ...(boundDelivery ? [
+          `  delivery:${boundDelivery.manifest.status} baseline=${boundDelivery.manifest.baselineHead}`,
+          `  identity:prd=${boundDelivery.prdSha256.slice(0, 8)} split=${boundDelivery.splitSha256.slice(0, 8)} tasks=${boundDelivery.closedTaskCount}/${boundDelivery.totalTaskCount}`,
+        ] : []),
         ...readyLines(tasks),
       ].join("\n");
       results.push({
         epicId, ok: true, summary, worktreePath: worktree.worktreePath, branch: worktree.branch,
         paneState: status.data.state, agentStatus: status.data.runtime?.agentStatus, trust: status.data.trust,
         readyTaskIds: tasks.map((task) => task.id),
+        ...(boundDelivery ? {
+          deliveryStatus: boundDelivery.manifest.status,
+          deliveryBaseline: boundDelivery.manifest.baselineHead,
+          deliveryPrdSha256: boundDelivery.prdSha256,
+          deliverySplitSha256: boundDelivery.splitSha256,
+          deliveryClosedTaskCount: boundDelivery.closedTaskCount,
+          deliveryTotalTaskCount: boundDelivery.totalTaskCount,
+        } : {}),
       });
     } catch (error) {
       results.push({ epicId, ok: false, error: (error as Error).message, summary: `✗ ${epicId}: ${(error as Error).message}` });
@@ -257,13 +308,31 @@ async function statusForEpic(repo: string, epicId: string, api: PaneApi, deps: P
   const layout = deps.resolveLayout(repo, epicId);
   const repositoryRoot = layout.repositoryRoot;
   const epic = requireEpic(deps, repositoryRoot, epicId, true);
+  const children = deps.children(repositoryRoot, epicId);
   const worktree = deps.listWorktrees(repositoryRoot).find((record) => record.owned && record.epicId === epicId);
+  const manifest = deps.readDeliveryManifest(layout);
+  if (manifest && worktree && (worktree.branch !== layout.branch || path.resolve(worktree.path) !== path.resolve(layout.worktreePath))) {
+    throw new Error(`delivery worktree identity drift:expected=${layout.worktreePath}/${layout.branch},actual=${worktree.path}/${worktree.branch}`);
+  }
+  const delivery = manifest ? validateDeliveryBinding({ manifest, layout, repositoryRoot, children, head: deps.gitHead(repositoryRoot), worktreeHead: worktree?.head }) : undefined;
   const tasks = readyForEpic(deps, repositoryRoot, epicId);
+  const deliveryLines = delivery ? [
+    `  delivery:${delivery.manifest.status} baseline=${delivery.manifest.baselineHead}`,
+    `  identity:prd=${delivery.prdSha256.slice(0, 8)} split=${delivery.splitSha256.slice(0, 8)} tasks=${delivery.closedTaskCount}/${delivery.totalTaskCount}`,
+  ] : [];
   if (!worktree || !fs.existsSync(layout.worktreePath)) {
     return {
       epicId, ok: true, paneState: "absent", branch: layout.branch, worktreePath: layout.worktreePath,
       readyTaskIds: tasks.map((task) => task.id),
-      summary: [`○ ${epicId} ${epic.title}`, `  worktree:absent (${layout.worktreePath})`, `  branch:${layout.branch}`, `  pane:absent`, ...readyLines(tasks)].join("\n"),
+      summary: [`○ ${epicId} ${epic.title}`, `  worktree:absent (${layout.worktreePath})`, `  branch:${layout.branch}`, `  pane:absent`, ...deliveryLines, ...readyLines(tasks)].join("\n"),
+      ...(delivery ? {
+        deliveryStatus: delivery.manifest.status,
+        deliveryBaseline: delivery.manifest.baselineHead,
+        deliveryPrdSha256: delivery.prdSha256,
+        deliverySplitSha256: delivery.splitSha256,
+        deliveryClosedTaskCount: delivery.closedTaskCount,
+        deliveryTotalTaskCount: delivery.totalTaskCount,
+      } : {}),
     };
   }
   const status = await api.getProjectPaneStatus({ cwd: layout.worktreePath });
@@ -281,6 +350,14 @@ async function statusForEpic(repo: string, epicId: string, api: PaneApi, deps: P
     agentStatus: status.data.runtime?.agentStatus, trust: status.data.trust, readyTaskIds: tasks.map((task) => task.id),
     runId: run?.runId, runTaskId: run?.taskId, runKind: run?.kind, runStatus: run?.status, runAgent: run?.agent, runArtifactDir: run?.artifactDir,
     receiptStatus: receipt?.status, receiptChildRunId: receipt?.childRunId, receiptModel: receipt?.model, receiptTurns: receipt?.turns,
+    ...(delivery ? {
+      deliveryStatus: delivery.manifest.status,
+      deliveryBaseline: delivery.manifest.baselineHead,
+      deliveryPrdSha256: delivery.prdSha256,
+      deliverySplitSha256: delivery.splitSha256,
+      deliveryClosedTaskCount: delivery.closedTaskCount,
+      deliveryTotalTaskCount: delivery.totalTaskCount,
+    } : {}),
     summary: [
       `● ${epicId} ${epic.title}`,
       `  worktree:${layout.worktreePath}`,
@@ -289,6 +366,7 @@ async function statusForEpic(repo: string, epicId: string, api: PaneApi, deps: P
       `  trust:${status.data.trust}`,
       runLine,
       receiptLine,
+      ...deliveryLines,
       ...readyLines(tasks),
     ].join("\n"),
   };

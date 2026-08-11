@@ -157,9 +157,12 @@ export function deliveryManifestPath(repository: string, epicId: string, options
 }
 
 export function readDeliveryManifest(file: string): DeliveryManifest | undefined {
-  if (!fs.existsSync(file)) return undefined;
   let stat: fs.Stats;
-  try { stat = fs.lstatSync(file); } catch { return undefined; }
+  try { stat = fs.lstatSync(file); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new DeliveryPrepareError("INVALID_MANIFEST", `delivery manifest 无法读取:${file}:${(error as Error).message}`);
+  }
   if (stat.isSymbolicLink() || !stat.isFile() || fs.realpathSync(file) !== path.resolve(file)) {
     throw new DeliveryPrepareError("SYMLINK_RUNTIME", `delivery manifest 不是 canonical regular file:${file}`);
   }
@@ -274,9 +277,93 @@ function validateDeliveryManifest(value: unknown, file: string): DeliveryManifes
   };
 }
 
-function sameStringArray(a: unknown, b: string[]): boolean {
-  return Array.isArray(a) && a.length === b.length && a.every((v, i) => v === b[i]);
+export interface DeliveryBindingInspection {
+  manifest: DeliveryManifest;
+  closedTaskCount: number;
+  totalTaskCount: number;
+  prdSha256: string;
+  splitSha256: string;
 }
+
+/**
+ * Reconcile a complete delivery receipt with the current repository, Git
+ * layout, source inputs, and Beads children. This is intentionally read-only:
+ * callers use it as the fail-closed gate immediately before opening a pane.
+ */
+export function validateDeliveryBinding(args: {
+  manifest: DeliveryManifest;
+  layout: EpicWorktreeLayout;
+  repositoryRoot: string;
+  children: BdIssue[];
+  head: string | undefined;
+  worktreeHead?: string;
+}): DeliveryBindingInspection {
+  const { manifest, layout } = args;
+  if (manifest.status !== "complete") {
+    throw new DeliveryPrepareError("INVALID_MANIFEST", `delivery manifest status 必须是 complete:${manifest.status}`);
+  }
+  const repositoryRoot = fs.realpathSync(args.repositoryRoot);
+  if (repositoryRoot !== path.resolve(args.repositoryRoot) || manifest.repositoryRoot !== repositoryRoot || layout.repositoryRoot !== repositoryRoot) {
+    throw new DeliveryPrepareError("IDENTITY_DRIFT", `delivery repository identity drift:expected=${repositoryRoot},manifest=${manifest.repositoryRoot},layout=${layout.repositoryRoot}`);
+  }
+  if (manifest.epicId !== layout.epicId || manifest.branch !== layout.branch || path.resolve(manifest.worktreePath) !== path.resolve(layout.worktreePath)) {
+    throw new DeliveryPrepareError("IDENTITY_DRIFT", `delivery epic/branch/worktree identity drift:epic=${manifest.epicId}/${layout.epicId},branch=${manifest.branch}/${layout.branch},worktree=${manifest.worktreePath}/${layout.worktreePath}`);
+  }
+  try {
+    const worktreeStat = fs.lstatSync(layout.worktreePath);
+    if (worktreeStat.isSymbolicLink() || fs.realpathSync(layout.worktreePath) !== path.resolve(layout.worktreePath)) {
+      throw new DeliveryPrepareError("IDENTITY_DRIFT", `deterministic worktree path identity drift:${layout.worktreePath}`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  if (path.resolve(manifest.runtimeRoot) !== path.dirname(path.resolve(manifest.manifestPath)) || path.resolve(manifest.manifestPath) !== path.resolve(path.join(manifest.runtimeRoot, "delivery.json"))) {
+    throw new DeliveryPrepareError("INVALID_MANIFEST", "delivery runtime/manifest path identity 无效");
+  }
+  const runtimeRelative = path.relative(repositoryRoot, path.resolve(manifest.runtimeRoot));
+  if (runtimeRelative === "" || (!runtimeRelative.startsWith("..") && !path.isAbsolute(runtimeRelative))) {
+    throw new DeliveryPrepareError("IDENTITY_DRIFT", "delivery runtime 不得位于 canonical main repo 内");
+  }
+  const prdPath = canonicalExisting(manifest.prdPath, "canonical PRD");
+  const splitPath = canonicalExisting(manifest.splitManifestPath, "split manifest");
+  if (prdPath !== path.resolve(manifest.prdPath) || splitPath !== path.resolve(manifest.splitManifestPath)) {
+    throw new DeliveryPrepareError("IDENTITY_DRIFT", "manifest PRD/split path 不是 canonical path");
+  }
+  const prdSha256 = sha256File(prdPath);
+  if (!prdSha256 || prdSha256 !== manifest.prdSha256) {
+    throw new DeliveryPrepareError("IDENTITY_DRIFT", `PRD hash drift:expected=${manifest.prdSha256},actual=${prdSha256 ?? "missing"}`);
+  }
+  let splitValue: unknown;
+  try { splitValue = JSON.parse(fs.readFileSync(splitPath, "utf8")); }
+  catch (error) { throw new DeliveryPrepareError("INVALID_SPLIT", `split manifest JSON 无效:${(error as Error).message}`); }
+  const split = validateSplit(splitValue, splitPath, prdPath, prdSha256, {
+    ...defaultDeps,
+    readFile: (file) => fs.readFileSync(file, "utf8"),
+    sha256: (file) => sha256File(file),
+  });
+  if (split.hash !== manifest.splitSha256 || JSON.stringify(split.tasks) !== JSON.stringify(manifest.tasks)) {
+    throw new DeliveryPrepareError("IDENTITY_DRIFT", `split identity drift:expected=${manifest.splitSha256},actual=${split.hash ?? "missing"}`);
+  }
+  const expectedIds = manifest.tasks.map((task) => task.id);
+  const actualIds = args.children.filter((issue) => issue.issue_type === "task").map((issue) => issue.id);
+  if (actualIds.length !== expectedIds.length || new Set(actualIds).size !== actualIds.length || !expectedIds.every((id) => actualIds.includes(id))) {
+    throw new DeliveryPrepareError("TASK_GRAPH_DRIFT", `Beads task set drift:expected=${expectedIds.join(",")},actual=${actualIds.join(",")}`);
+  }
+  if (!args.head || args.head !== manifest.baselineHead) {
+    throw new DeliveryPrepareError("BASELINE_DRIFT", `canonical main baseline drift:expected=${manifest.baselineHead},actual=${args.head ?? "missing"}`);
+  }
+  if (args.worktreeHead !== undefined && args.worktreeHead !== manifest.baselineHead) {
+    throw new DeliveryPrepareError("BASELINE_DRIFT", `initial worktree HEAD drift:expected=${manifest.baselineHead},actual=${args.worktreeHead}`);
+  }
+  return {
+    manifest,
+    closedTaskCount: args.children.filter((issue) => issue.issue_type === "task" && issue.status === "closed").length,
+    totalTaskCount: expectedIds.length,
+    prdSha256,
+    splitSha256: split.hash,
+  };
+}
+
 
 function validateSplit(split: any, splitPath: string, prdPath: string, prdHash: string, deps: DeliveryPrepareDeps): { hash: string; tasks: DeliveryTask[] } {
   if (!split || typeof split !== "object" || Array.isArray(split) || split.status !== "complete") {
