@@ -6,6 +6,8 @@ import * as path from "node:path";
 import test from "node:test";
 import {
   ensureEpicWorktree,
+  ensureBoundEpicWorktree,
+  createFreshEpicWorktree,
   EpicWorktreeError,
   listEpicWorktrees,
   resolveEpicWorktreeLayout,
@@ -127,4 +129,45 @@ test("supports an explicit test root and rejects unsafe epic identifiers", () =>
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("fresh delivery bind uses atomic -b and rejects a foreign ref race", () => {
+  const { root, repo } = createRepository();
+  try {
+    const layout = resolveEpicWorktreeLayout(repo, "race");
+    const baseline = git(repo, "rev-parse", "HEAD");
+    let raced = false;
+    const wrappedGit = (cwd: string, args: string[]) => {
+      if (!raced && args[0] === "worktree" && args[1] === "add" && args[2] === "-b") {
+        raced = true;
+        git(repo, "update-ref", layout.branchRef, baseline);
+      }
+      try {
+        const stdout = execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+        return { status: 0, stdout, stderr: "" };
+      } catch (error: any) {
+        return { status: error.status ?? 1, stdout: error.stdout ?? "", stderr: error.stderr ?? String(error) };
+      }
+    };
+    assert.throws(() => createFreshEpicWorktree(repo, "race", baseline, { git: wrappedGit }), (error: unknown) => error instanceof EpicWorktreeError && error.code === "GIT_COMMAND_FAILED");
+    assert.equal(raced, true);
+    assert.equal(git(repo, "show-ref", "--verify", "--quiet", layout.branchRef), "");
+    assert.equal(fs.existsSync(layout.worktreePath), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("bound worktree recreation attaches an existing branch and refuses a deleted branch", () => {
+  const { root, repo } = createRepository();
+  try {
+    const baseline = git(repo, "rev-parse", "HEAD");
+    const created = createFreshEpicWorktree(repo, "bound", baseline);
+    const branch = created.branch;
+    git(repo, "worktree", "remove", "--force", created.worktreePath);
+    const recreated = ensureBoundEpicWorktree(repo, "bound");
+    assert.equal(recreated.created, true);
+    assert.equal(git(recreated.worktreePath, "branch", "--show-current"), branch);
+    git(repo, "worktree", "remove", "--force", recreated.worktreePath);
+    git(repo, "update-ref", "-d", created.branchRef);
+    assert.throws(() => ensureBoundEpicWorktree(repo, "bound"), (error: unknown) => error instanceof EpicWorktreeError && error.code === "WORKTREE_IDENTITY_MISMATCH");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

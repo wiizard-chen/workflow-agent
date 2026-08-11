@@ -3,10 +3,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import * as bd from "../../bd.ts";
-import { ensureEpicWorktree, listEpicWorktrees, resolveEpicWorktreeLayout, type EnsureEpicWorktreeResult } from "../epic-worktrees.ts";
+import { ensureEpicWorktree, ensureBoundEpicWorktree, createFreshEpicWorktree, listEpicWorktrees, resolveEpicWorktreeLayout, type EnsureEpicWorktreeResult } from "../epic-worktrees.ts";
 import { paneRunBlocksClose, readPaneRunState, resolveCurrentEpicPane, withPaneLifecycleLease, type PaneRunState } from "../pane-execution.ts";
 import { loadProjectPanesApi } from "../project-pane-api.ts";
-import { readDeliveryManifest, readDeliveryBinding, createDeliveryBinding, deliveryBindingPath, persistDeliveryBinding, validateDeliveryBinding, type DeliveryBindingInspection, type DeliveryBindingReceipt, type DeliveryManifest } from "../delivery.ts";
+import { readDeliveryManifest, readDeliveryBinding, createDeliveryBinding, deliveryBindingPath, persistDeliveryBinding, validateDeliveryBinding, withDeliveryLifecycleLease, type DeliveryBindingInspection, type DeliveryBindingReceipt, type DeliveryManifest } from "../delivery.ts";
 
 export const TESTED_PI_VERSION = "0.84.1";
 export const TESTED_HERDR_VERSION = "0.8.0";
@@ -31,6 +31,8 @@ export interface PaneCommandDeps {
   children(repo: string, epicId: string): bd.BdIssue[];
   readyTasks(repo: string): bd.BdIssue[];
   ensureWorktree(repo: string, epicId: string): EnsureEpicWorktreeResult;
+  bindFreshWorktree?(repo: string, epicId: string, baselineHead: string): EnsureEpicWorktreeResult;
+  recreateBoundWorktree?(repo: string, epicId: string): EnsureEpicWorktreeResult;
   listWorktrees(repo: string): ReturnType<typeof listEpicWorktrees>;
   resolveLayout(repo: string, epicId: string): ReturnType<typeof resolveEpicWorktreeLayout>;
   loadApi(): Promise<PaneApi>;
@@ -43,6 +45,7 @@ export interface PaneCommandDeps {
   readDeliveryBinding?(file: string): DeliveryBindingReceipt | undefined;
   createDeliveryBinding?(manifest: DeliveryManifest): DeliveryBindingReceipt;
   persistDeliveryBinding?(file: string, receipt: DeliveryBindingReceipt): void;
+  deliveryLease<T>(runtimeRoot: string, fn: () => Promise<T> | T): Promise<T>;
   branchExists?(repo: string, branchRef: string): boolean;
   gitHead(repo: string): string | undefined;
 }
@@ -81,6 +84,8 @@ const defaultDeps: PaneCommandDeps = {
   children: (repo, epicId) => bd.children(repo, epicId),
   readyTasks: (repo) => bd.readyTasks(repo),
   ensureWorktree: (repo, epicId) => ensureEpicWorktree(repo, epicId),
+  bindFreshWorktree: (repo, epicId, baselineHead) => createFreshEpicWorktree(repo, epicId, baselineHead),
+  recreateBoundWorktree: (repo, epicId) => ensureBoundEpicWorktree(repo, epicId),
   listWorktrees: (repo) => listEpicWorktrees(repo),
   resolveLayout: (repo, epicId) => resolveEpicWorktreeLayout(repo, epicId),
   loadApi: () => loadProjectPanesApi() as Promise<PaneApi>,
@@ -96,6 +101,7 @@ const defaultDeps: PaneCommandDeps = {
   delay: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   readRunState: (cwd) => readPaneRunState(resolveCurrentEpicPane(cwd)),
   lifecycleLease: (cwd, fn) => withPaneLifecycleLease(resolveCurrentEpicPane(cwd), fn),
+  deliveryLease: (runtimeRoot, fn) => withDeliveryLifecycleLease(runtimeRoot, fn),
   readDeliveryManifest: (layout) => readDeliveryManifest(path.join(layout.worktreeBase, ".pi-workflow-runtime", layout.epicId, "delivery.json")),
   readDeliveryBinding: (file) => readDeliveryBinding(file),
   createDeliveryBinding: (manifest) => createDeliveryBinding(manifest),
@@ -111,7 +117,15 @@ const defaultDeps: PaneCommandDeps = {
 };
 
 function mergedDeps(overrides: Partial<PaneCommandDeps> = {}): PaneCommandDeps {
-  return { ...defaultDeps, ...overrides };
+  const deps = { ...defaultDeps, ...overrides } as PaneCommandDeps;
+  // Keep existing command-level test/integration adapters source-compatible:
+  // an explicit ensureWorktree adapter is the old single operation and must not
+  // be shadowed by the production Git bind helpers.
+  if (Object.prototype.hasOwnProperty.call(overrides, "ensureWorktree") && !Object.prototype.hasOwnProperty.call(overrides, "bindFreshWorktree")) {
+    deps.bindFreshWorktree = undefined;
+    deps.recreateBoundWorktree = undefined;
+  }
+  return deps;
 }
 
 export function parseEpicIds(args: string): string[] {
@@ -252,6 +266,8 @@ export async function cmdPaneBuild(ctx: ExtensionCommandContext, args: string, o
       const layout = deps.resolveLayout(ctx.cwd, epicId);
       const repositoryRoot = layout.repositoryRoot;
       const epic = requireEpic(deps, repositoryRoot, epicId, false);
+      const runtimeRoot = path.join(layout.worktreeBase, ".pi-workflow-runtime", layout.epicId);
+      const deliveryBuild = async () => {
       const children = deps.children(repositoryRoot, epicId);
       const tasks = readyForEpic(deps, repositoryRoot, epicId);
       const manifest = deps.readDeliveryManifest(layout);
@@ -260,16 +276,21 @@ export async function cmdPaneBuild(ctx: ExtensionCommandContext, args: string, o
       if (manifest) {
         const bindingFile = deliveryBindingPath(manifest);
         binding = deps.readDeliveryBinding?.(bindingFile);
-        if (binding) delivery = inspectDelivery(deps, layout, children, undefined, binding);
-        else {
-          // A complete delivery manifest is not enough to authorize a pane. A
-          // first bind must start from an entirely fresh deterministic branch,
-          // path, and worktree, all at the exact canonical-main baseline.
+        if (binding) {
+          // A bound delivery may only reuse its still-existing branch. If the
+          // worktree disappeared, the helper attaches that existing ref; it
+          // never recreates a deleted branch from main.
+          delivery = inspectDelivery(deps, layout, children, undefined, binding);
+        } else {
           inspectDelivery(deps, layout, children);
           assertFirstDeliveryBindIsFresh(deps, layout);
         }
       }
-      const worktree = deps.ensureWorktree(repositoryRoot, epicId);
+      const worktree = manifest
+        ? (binding
+          ? (deps.recreateBoundWorktree?.(repositoryRoot, epicId) ?? deps.ensureWorktree(repositoryRoot, epicId))
+          : (deps.bindFreshWorktree?.(repositoryRoot, epicId, manifest.baselineHead) ?? deps.ensureWorktree(repositoryRoot, epicId)))
+        : deps.ensureWorktree(repositoryRoot, epicId);
       let boundDelivery = delivery;
       if (manifest) {
         if (worktree.branch !== layout.branch || path.resolve(worktree.worktreePath) !== path.resolve(layout.worktreePath) || path.resolve(worktree.repositoryRoot) !== path.resolve(layout.repositoryRoot)) {
@@ -323,6 +344,9 @@ export async function cmdPaneBuild(ctx: ExtensionCommandContext, args: string, o
           deliveryTotalTaskCount: boundDelivery.totalTaskCount,
         } : {}),
       });
+      };
+      if (deps.readDeliveryManifest(layout)) await deps.deliveryLease(runtimeRoot, deliveryBuild);
+      else await deliveryBuild();
     } catch (error) {
       results.push({ epicId, ok: false, error: (error as Error).message, summary: `✗ ${epicId}: ${(error as Error).message}` });
     }
@@ -363,6 +387,9 @@ async function statusForEpic(repo: string, epicId: string, api: PaneApi, deps: P
   const foreignBranch = worktrees.find((record) => record.branchRef === layout.branchRef && (!worktree || path.resolve(record.path) !== path.resolve(worktree.path)));
   const manifest = deps.readDeliveryManifest(layout);
   const binding = manifest && deps.readDeliveryBinding?.(deliveryBindingPath(manifest));
+  if (manifest && binding && deps.branchExists && !deps.branchExists(repositoryRoot, layout.branchRef)) {
+    throw new Error(`delivery branch drift: bound branch is missing:${layout.branch}`);
+  }
   if (manifest && !binding) throw new Error(`delivery manifest exists without valid binding receipt:${deliveryBindingPath(manifest)}`);
   if (manifest && foreignBranch) throw new Error(`delivery worktree identity drift:branch ${layout.branch} attached at ${foreignBranch.path}`);
   if (manifest && !worktree && fs.existsSync(layout.worktreePath)) throw new Error(`delivery worktree identity drift:unbound path exists:${layout.worktreePath}`);

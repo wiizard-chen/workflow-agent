@@ -202,7 +202,17 @@ export function resolveEpicWorktreeLayout(repository: string, epicId: string, op
   };
 }
 
+function branchRefExists(layout: EpicWorktreeLayout, options: EpicWorktreeOptions): boolean {
+  return git(options, layout.repositoryRoot, ["show-ref", "--verify", "--quiet", layout.branchRef], true).status === 0;
+}
+
 function validateExisting(layout: EpicWorktreeLayout, record: Omit<EpicWorktreeRecord, "owned">, options: EpicWorktreeOptions): EnsureEpicWorktreeResult {
+  if (!branchRefExists(layout, options)) {
+    throw new EpicWorktreeError("WORKTREE_IDENTITY_MISMATCH", `Bound epic branch is missing: ${layout.branch}`, {
+      branch: layout.branch,
+      branchRef: layout.branchRef,
+    });
+  }
   if (record.prunable !== undefined || !fs.existsSync(record.path)) {
     throw new EpicWorktreeError("STALE_WORKTREE_RECORD", `Git still registers a stale epic worktree at ${record.path}`, {
       path: record.path,
@@ -231,6 +241,64 @@ function validateExisting(layout: EpicWorktreeLayout, record: Omit<EpicWorktreeR
     });
   }
   return { ...layout, created: false, reused: true, head: record.head ?? git(options, actualPath, ["rev-parse", "HEAD"]).stdout.trim() };
+}
+
+export function createFreshEpicWorktree(repository: string, epicId: string, baselineHead: string, options: EpicWorktreeOptions = {}): EnsureEpicWorktreeResult {
+  const layout = resolveEpicWorktreeLayout(repository, epicId, options);
+  const records = readAllWorktrees(layout.repositoryRoot, options);
+  const existing = records.find((record) => path.resolve(record.path) === path.resolve(layout.worktreePath) || record.branchRef === layout.branchRef);
+  if (existing) {
+    throw new EpicWorktreeError("PATH_CONFLICT", `Fresh delivery bind requires an unused worktree and branch: ${layout.branch}`, {
+      path: existing.path,
+      branchRef: existing.branchRef,
+    });
+  }
+  if (pathEntryExists(layout.worktreePath)) {
+    throw new EpicWorktreeError("PATH_CONFLICT", `Deterministic epic worktree path already exists: ${layout.worktreePath}`, { path: layout.worktreePath });
+  }
+  if (!/^[0-9a-f]{40}$/.test(baselineHead)) {
+    throw new EpicWorktreeError("GIT_COMMAND_FAILED", `Invalid delivery baseline: ${baselineHead}`);
+  }
+  fs.mkdirSync(layout.worktreeBase, { recursive: true });
+  // Deliberately do not probe the branch and then choose an attach operation.
+  // `-b` is the linearization point: a foreign ref created after the prechecks
+  // makes Git fail instead of being accepted as the first delivery binding.
+  git(options, layout.repositoryRoot, ["worktree", "add", "-b", layout.branch, layout.worktreePath, baselineHead]);
+  const createdRecord = readAllWorktrees(layout.repositoryRoot, options).find((record) => path.resolve(record.path) === path.resolve(layout.worktreePath));
+  if (!createdRecord) throw new EpicWorktreeError("WORKTREE_IDENTITY_MISMATCH", `Git created no worktree record at ${layout.worktreePath}`, { layout });
+  const validated = validateExisting(layout, createdRecord, options);
+  if (validated.head !== baselineHead) {
+    throw new EpicWorktreeError("WORKTREE_IDENTITY_MISMATCH", `Fresh delivery worktree baseline drift: expected=${baselineHead}, actual=${validated.head}`, { layout, baselineHead, actualHead: validated.head });
+  }
+  return { ...validated, created: true, reused: false };
+}
+
+export function ensureBoundEpicWorktree(repository: string, epicId: string, options: EpicWorktreeOptions = {}): EnsureEpicWorktreeResult {
+  const layout = resolveEpicWorktreeLayout(repository, epicId, options);
+  const records = readAllWorktrees(layout.repositoryRoot, options);
+  const targetRecord = records.find((record) => path.resolve(record.path) === path.resolve(layout.worktreePath));
+  if (targetRecord?.prunable !== undefined) {
+    // A bound worktree may have been removed out-of-band. Prune only the stale
+    // registration, then re-read identity before attaching the retained ref.
+    git(options, layout.repositoryRoot, ["worktree", "prune"]);
+  }
+  const refreshedRecords = targetRecord?.prunable !== undefined ? readAllWorktrees(layout.repositoryRoot, options) : records;
+  const currentTarget = refreshedRecords.find((record) => path.resolve(record.path) === path.resolve(layout.worktreePath));
+  if (currentTarget) return validateExisting(layout, currentTarget, options);
+  const branchRecord = refreshedRecords.find((record) => record.branchRef === layout.branchRef);
+  if (branchRecord) throw new EpicWorktreeError("BRANCH_ATTACHED_ELSEWHERE", `${layout.branch} is already attached at ${branchRecord.path}`, { branch: layout.branch, actualPath: branchRecord.path, expectedPath: layout.worktreePath });
+  if (pathEntryExists(layout.worktreePath)) throw new EpicWorktreeError("PATH_CONFLICT", `Deterministic epic worktree path already exists: ${layout.worktreePath}`, { path: layout.worktreePath });
+  if (!branchRefExists(layout, options)) {
+    throw new EpicWorktreeError("WORKTREE_IDENTITY_MISMATCH", `Bound epic branch is missing; refusing to recreate it: ${layout.branch}`, { branch: layout.branch, branchRef: layout.branchRef });
+  }
+  fs.mkdirSync(layout.worktreeBase, { recursive: true });
+  // Bound recreation must attach the existing ref. Never use -b here: a
+  // deleted ref must fail closed rather than being recreated from main.
+  git(options, layout.repositoryRoot, ["worktree", "add", layout.worktreePath, layout.branch]);
+  const createdRecord = readAllWorktrees(layout.repositoryRoot, options).find((record) => path.resolve(record.path) === path.resolve(layout.worktreePath));
+  if (!createdRecord) throw new EpicWorktreeError("WORKTREE_IDENTITY_MISMATCH", `Git created no worktree record at ${layout.worktreePath}`, { layout });
+  const validated = validateExisting(layout, createdRecord, options);
+  return { ...validated, created: true, reused: false };
 }
 
 export function ensureEpicWorktree(repository: string, epicId: string, options: EpicWorktreeOptions = {}): EnsureEpicWorktreeResult {

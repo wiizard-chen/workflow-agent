@@ -333,13 +333,28 @@ export function createDeliveryBinding(manifest: DeliveryManifest, now = new Date
 
 export function persistDeliveryBinding(file: string, receipt: DeliveryBindingReceipt): void {
   validateDeliveryBindingReceipt(receipt, file);
+  const parent = path.dirname(file);
+  assertCanonicalDirectory(parent, "binding parent");
+  const temp = path.join(parent, `.delivery-binding-${randomUUID()}.tmp`);
+  let fd: number | undefined;
   try {
-    fs.lstatSync(file);
-    throw new DeliveryPrepareError("IDENTITY_DRIFT", `delivery binding receipt 已存在，拒绝覆盖:${file}`);
+    fd = fs.openSync(temp, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+    fs.writeFileSync(fd, `${JSON.stringify(receipt, null, 2)}\n`);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd); fd = undefined;
+    // link(2) is the exclusive publication point. Unlike lstat+rename it
+    // cannot overwrite a receipt created by a concurrent binder.
+    fs.linkSync(temp, file);
+    fs.unlinkSync(temp);
+    try { const dirFd = fs.openSync(parent, fs.constants.O_RDONLY); fs.fsyncSync(dirFd); fs.closeSync(dirFd); } catch { /* best effort */ }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (fd !== undefined) fs.closeSync(fd);
+    try { fs.rmSync(temp, { force: true }); } catch { /* preserve original error */ }
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new DeliveryPrepareError("IDENTITY_DRIFT", `delivery binding receipt 已存在，拒绝覆盖:${file}`);
+    }
+    throw error;
   }
-  writeAtomic(file, `${JSON.stringify(receipt, null, 2)}\n`);
 }
 
 export function validateDeliveryReceipt(args: { receipt: DeliveryBindingReceipt; manifest: DeliveryManifest; layout: EpicWorktreeLayout; repositoryRoot: string }): void {
@@ -508,6 +523,26 @@ function writeAtomic(file: string, contents: string): void {
     if (fd !== undefined) fs.closeSync(fd);
     try { fs.rmSync(temp, { force: true }); } catch { /* preserve original error */ }
     throw error;
+  }
+}
+
+export async function withDeliveryLifecycleLease<T>(runtimeRoot: string, fn: () => Promise<T> | T): Promise<T> {
+  const lock = path.join(path.resolve(runtimeRoot), "delivery.lock");
+  let fd: number | undefined;
+  let acquired = false;
+  try {
+    fd = fs.openSync(lock, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+    acquired = true;
+    fs.writeFileSync(fd, `${process.pid}\n`); fs.fsyncSync(fd);
+    return await fn();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new DeliveryPrepareError("LOCKED", `delivery lifecycle 已被锁定:${lock}`);
+    throw error;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+    if (acquired) {
+      try { fs.rmSync(lock, { force: true }); } catch { /* preserve operation result */ }
+    }
   }
 }
 

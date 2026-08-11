@@ -6,7 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
 import { cmdPaneBuild, cmdPaneStatus } from "../extensions/workflow/commands/panes.ts";
-import { readDeliveryManifest, readDeliveryBinding, validateDeliveryBinding, type DeliveryManifest } from "../extensions/workflow/delivery.ts";
+import { readDeliveryManifest, readDeliveryBinding, validateDeliveryBinding, persistDeliveryBinding, createDeliveryBinding, type DeliveryManifest } from "../extensions/workflow/delivery.ts";
 import type { BdIssue } from "../extensions/bd.ts";
 
 function sha(file: string): string { return createHash("sha256").update(fs.readFileSync(file)).digest("hex"); }
@@ -72,7 +72,7 @@ function commandDeps(f: ReturnType<typeof fixture>, options: { binding?: boolean
     env: {}, delay: async () => {}, readRunState: () => undefined, lifecycleLease: async (_cwd: string, fn: any) => await fn(),
     readDeliveryManifest: () => f.manifest,
     readDeliveryBinding: (file: string) => options.binding === false ? undefined : readDeliveryBinding(file),
-    branchExists: () => options.branchExists === true,
+    branchExists: () => options.branchExists ?? options.binding !== false,
     gitHead: () => f.baselineHead,
     ensureWorktree: () => {
       calls.push(["ensure"]);
@@ -217,5 +217,75 @@ test("invalid external manifest is explicit, while absent manifest remains optio
     assert.throws(() => readDeliveryManifest(f.manifestPath), (error: unknown) => (error as { code?: string }).code === "INVALID_MANIFEST");
     fs.rmSync(f.manifestPath);
     assert.equal(readDeliveryManifest(f.manifestPath), undefined);
+  } finally { cleanup(f); }
+});
+
+test("delivery binding receipt publication is exclusive under repeated writers", () => {
+  const f = fixture();
+  try {
+    const file = path.join(f.runtimeRoot, "delivery-binding.json");
+    const first = createDeliveryBinding(f.manifest, "2026-01-01T00:00:00.000Z");
+    const second = createDeliveryBinding(f.manifest, "2026-01-01T00:00:01.000Z");
+    persistDeliveryBinding(file, first);
+    assert.throws(() => persistDeliveryBinding(file, second), (error: unknown) => (error as { code?: string }).code === "IDENTITY_DRIFT");
+    assert.equal(readDeliveryBinding(file)?.createdAt, first.createdAt);
+  } finally { cleanup(f); }
+});
+
+test("binding receipt survives pane-open failure and a retry reuses the bound worktree", async () => {
+  const f = fixture();
+  try {
+    fs.rmSync(f.worktreePath, { recursive: true, force: true });
+    const command = commandDeps(f, { binding: false, created: true });
+    let opens = 0;
+    command.deps.loadApi = async () => ({
+      PROJECT_PANES_API_VERSION: 1,
+      async openProjectPane() { opens += 1; if (opens === 1) return { ok: false, error: { code: "OPEN_FAILED", message: "injected" } }; return { ok: true, data: { projectRoot: f.worktreePath, binding: { paneId: "pane-1", projectRoot: f.worktreePath, herdrVersion: "herdr 0.8.0" } } }; },
+      async getProjectPaneStatus() { return { ok: true, data: { state: "open", projectRoot: f.worktreePath, ownership: "verified", safeToClose: false, trust: "human-verification-required", binding: { paneId: "pane-1", projectRoot: f.worktreePath }, runtime: { paneId: "pane-1", agentStatus: "idle" } } }; },
+    });
+    const first = await cmdPaneBuild({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, command.deps);
+    assert.equal(first[0].ok, false);
+    assert.ok(readDeliveryBinding(path.join(f.runtimeRoot, "delivery-binding.json")));
+    const retryDeps = commandDeps(f, { created: false });
+    retryDeps.deps.loadApi = command.deps.loadApi;
+    const retry = await cmdPaneBuild({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, retryDeps.deps);
+    assert.equal(retry[0].ok, true, retry[0].error);
+    assert.equal(opens, 2);
+  } finally { cleanup(f); }
+});
+
+test("delivery source drift injected after binding is rejected before pane open", async () => {
+  const f = fixture();
+  try {
+    fs.rmSync(f.worktreePath, { recursive: true, force: true });
+    const command = commandDeps(f, { binding: false, created: true });
+    let opened = false;
+    command.deps.ensureWorktree = () => {
+      fs.appendFileSync(f.prdPath, "drift-after-bind\n");
+      fs.mkdirSync(f.worktreePath, { recursive: true });
+      return { ...f.layout, created: true, reused: false, head: f.baselineHead };
+    };
+    command.deps.loadApi = async () => ({
+      PROJECT_PANES_API_VERSION: 1,
+      async openProjectPane() { opened = true; return { ok: true }; },
+      async getProjectPaneStatus() { return { ok: true, data: {} }; },
+    });
+    const result = await cmdPaneBuild({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, command.deps);
+    assert.equal(result[0].ok, false);
+    assert.match(result[0].error ?? "", /PRD hash drift/);
+    assert.equal(opened, false);
+    assert.equal(fs.existsSync(f.worktreePath), true);
+    assert.ok(readDeliveryBinding(path.join(f.runtimeRoot, "delivery-binding.json")));
+  } finally { cleanup(f); }
+});
+
+test("status reports bound branch deletion as drift instead of absent progress", async () => {
+  const f = fixture();
+  try {
+    persistDeliveryBinding(path.join(f.runtimeRoot, "delivery-binding.json"), createDeliveryBinding(f.manifest));
+    const command = commandDeps(f, { binding: true, branchExists: false });
+    const result = await cmdPaneStatus({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, command.deps);
+    assert.equal(result[0].ok, false);
+    assert.match(result[0].error ?? "", /bound branch is missing/);
   } finally { cleanup(f); }
 });
