@@ -74,6 +74,7 @@ function commandDeps(f: ReturnType<typeof fixture>, options: { binding?: boolean
     readDeliveryManifest: () => f.manifest,
     readDeliveryBinding: (file: string) => options.binding === false ? undefined : readDeliveryBinding(file),
     branchExists: () => options.branchExists ?? worktreeEnsured,
+    branchHead: () => options.head ?? f.baselineHead,
     gitHead: () => f.baselineHead,
     ensureWorktree: () => {
       calls.push(["ensure"]);
@@ -363,6 +364,20 @@ test("manifest-bound build rechecks branch existence after ensure and before pan
     const result = await cmdPaneBuild({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, command.deps);
     assert.equal(result[0].ok, false);
     assert.match(result[0].error ?? "", /bound branch is missing/);
+    assert.equal(command.calls.some(([name]: any[]) => name === "open"), false);
+  } finally { cleanup(f); }
+});
+
+test("manifest-bound build re-reads branch object id before pane open", async () => {
+  const f = fixture();
+  try {
+    persistDeliveryBinding(path.join(f.runtimeRoot, "delivery-binding.json"), createDeliveryBinding(f.manifest));
+    const command = commandDeps(f, { binding: true });
+    command.deps.branchExists = () => true;
+    command.deps.branchHead = () => "f".repeat(40);
+    const result = await cmdPaneBuild({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, command.deps);
+    assert.equal(result[0].ok, false);
+    assert.match(result[0].error ?? "", /branch HEAD drift/);
     assert.equal(command.calls.some(([name]: any[]) => name === "open"), false);
   } finally { cleanup(f); }
 });

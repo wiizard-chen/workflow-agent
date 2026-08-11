@@ -48,6 +48,7 @@ export interface PaneCommandDeps {
   persistDeliveryBinding?(file: string, receipt: DeliveryBindingReceipt): void;
   deliveryLease<T>(runtimeRoot: string, fn: () => Promise<T> | T): Promise<T>;
   branchExists?(repo: string, branchRef: string): boolean;
+  branchHead?(repo: string, branchRef: string): string | undefined;
   gitHead(repo: string): string | undefined;
 }
 
@@ -110,6 +111,10 @@ const defaultDeps: PaneCommandDeps = {
   branchExists: (repo, branchRef) => {
     const result = spawnSync("git", ["-C", repo, "show-ref", "--verify", "--quiet", branchRef], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     return result.status === 0;
+  },
+  branchHead: (repo, branchRef) => {
+    const result = spawnSync("git", ["-C", repo, "rev-parse", "--verify", branchRef], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    return result.status === 0 ? (result.stdout ?? "").trim() : undefined;
   },
   gitHead: (repo) => {
     const result = spawnSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
@@ -355,7 +360,11 @@ export async function cmdPaneBuild(ctx: ExtensionCommandContext, args: string, o
           if (deps.branchExists && !deps.branchExists(repositoryRoot, layout.branchRef)) {
             throw new Error(`delivery branch drift: bound branch is missing:${layout.branch}`);
           }
-          boundDelivery = inspectDelivery(deps, layout, children, worktree.head, binding);
+          const freshBranchHead = deps.branchHead?.(repositoryRoot, layout.branchRef);
+          if (!freshBranchHead || freshBranchHead !== worktree.head) {
+            throw new Error(`delivery branch HEAD drift before pane open:ensured=${worktree.head},actual=${freshBranchHead ?? "missing"}`);
+          }
+          boundDelivery = inspectDelivery(deps, layout, children, freshBranchHead, binding);
         } else if (deps.readDeliveryManifest(layout)) {
           // A manual build must not downgrade a manifest that appeared during
           // ensure; it is safer to leave the worktree unopened and fail closed.
