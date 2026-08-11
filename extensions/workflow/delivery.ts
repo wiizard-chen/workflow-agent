@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { listAllStates, sha256File } from "./runtime.ts";
 import { gitHead, reqPath, type WorkflowState } from "../lib.ts";
 import * as bd from "../bd.ts";
@@ -8,6 +9,8 @@ import type { BdIssue } from "../bd.ts";
 import { resolveEpicWorktreeLayout, type EpicWorktreeLayout, type EpicWorktreeOptions } from "./epic-worktrees.ts";
 
 export const DELIVERY_MANIFEST_SCHEMA_VERSION = 1 as const;
+export const DELIVERY_BINDING_SCHEMA_VERSION = 1 as const;
+export const DELIVERY_BINDING_FILE = "delivery-binding.json";
 export const DELIVERY_ASSIGNEE = "pi-workflow.dev" as const;
 export type DeliveryStatus = "preparing" | "failed" | "complete";
 
@@ -277,12 +280,80 @@ function validateDeliveryManifest(value: unknown, file: string): DeliveryManifes
   };
 }
 
+export interface DeliveryBindingReceipt {
+  schemaVersion: typeof DELIVERY_BINDING_SCHEMA_VERSION;
+  manifestSha256: string;
+  repositoryRoot: string;
+  epicId: string;
+  branch: string;
+  worktreePath: string;
+  baselineHead: string;
+  createdAt: string;
+}
+
 export interface DeliveryBindingInspection {
   manifest: DeliveryManifest;
   closedTaskCount: number;
   totalTaskCount: number;
   prdSha256: string;
   splitSha256: string;
+}
+
+export function deliveryBindingPath(manifest: DeliveryManifest): string {
+  return path.join(path.resolve(manifest.runtimeRoot), DELIVERY_BINDING_FILE);
+}
+
+function validateDeliveryBindingReceipt(value: unknown, file: string): DeliveryBindingReceipt {
+  if (!isRecord(value)) throw new DeliveryPrepareError("INVALID_BINDING", "delivery binding receipt 必须是 object");
+  const allowed = new Set(["schemaVersion", "manifestSha256", "repositoryRoot", "epicId", "branch", "worktreePath", "baselineHead", "createdAt"]);
+  if ([...Object.keys(value)].some((key) => !allowed.has(key))) throw new DeliveryPrepareError("INVALID_BINDING", "delivery binding receipt 包含未知字段");
+  if (value.schemaVersion !== DELIVERY_BINDING_SCHEMA_VERSION || typeof value.manifestSha256 !== "string" || !/^[0-9a-f]{64}$/.test(value.manifestSha256) || typeof value.baselineHead !== "string" || !/^[0-9a-f]{40}$/.test(value.baselineHead)) throw new DeliveryPrepareError("INVALID_BINDING", "delivery binding receipt schema/hash/head 无效");
+  for (const field of ["repositoryRoot", "epicId", "branch", "worktreePath"] as const) manifestString(value[field], `binding.${field}`);
+  const createdAt = manifestTimestamp(value.createdAt, "binding.createdAt");
+  if (path.basename(file) !== DELIVERY_BINDING_FILE) throw new DeliveryPrepareError("INVALID_BINDING", "delivery binding receipt path 无效");
+  return { schemaVersion: DELIVERY_BINDING_SCHEMA_VERSION, manifestSha256: value.manifestSha256 as string, repositoryRoot: value.repositoryRoot as string, epicId: value.epicId as string, branch: value.branch as string, worktreePath: value.worktreePath as string, baselineHead: value.baselineHead as string, createdAt };
+}
+
+export function readDeliveryBinding(file: string): DeliveryBindingReceipt | undefined {
+  let stat: fs.Stats;
+  try { stat = fs.lstatSync(file); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new DeliveryPrepareError("INVALID_BINDING", `delivery binding receipt 无法读取:${file}`);
+  }
+  if (stat.isSymbolicLink() || !stat.isFile() || fs.realpathSync(file) !== path.resolve(file)) throw new DeliveryPrepareError("SYMLINK_RUNTIME", `delivery binding receipt 不是 canonical regular file:${file}`);
+  try { return validateDeliveryBindingReceipt(JSON.parse(fs.readFileSync(file, "utf8")), file); }
+  catch (error) { if (error instanceof DeliveryPrepareError) throw error; throw new DeliveryPrepareError("INVALID_BINDING", `delivery binding receipt 无法解析:${(error as Error).message}`); }
+}
+
+export function createDeliveryBinding(manifest: DeliveryManifest, now = new Date().toISOString()): DeliveryBindingReceipt {
+  const manifestSha256 = sha256File(manifest.manifestPath);
+  if (!manifestSha256) throw new DeliveryPrepareError("INVALID_MANIFEST", "无法计算 delivery manifest hash");
+  return { schemaVersion: DELIVERY_BINDING_SCHEMA_VERSION, manifestSha256, repositoryRoot: path.resolve(manifest.repositoryRoot), epicId: manifest.epicId, branch: manifest.branch, worktreePath: path.resolve(manifest.worktreePath), baselineHead: manifest.baselineHead, createdAt: now };
+}
+
+export function persistDeliveryBinding(file: string, receipt: DeliveryBindingReceipt): void {
+  validateDeliveryBindingReceipt(receipt, file);
+  try {
+    fs.lstatSync(file);
+    throw new DeliveryPrepareError("IDENTITY_DRIFT", `delivery binding receipt 已存在，拒绝覆盖:${file}`);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  writeAtomic(file, `${JSON.stringify(receipt, null, 2)}\n`);
+}
+
+export function validateDeliveryReceipt(args: { receipt: DeliveryBindingReceipt; manifest: DeliveryManifest; layout: EpicWorktreeLayout; repositoryRoot: string }): void {
+  const { receipt, manifest, layout } = args;
+  const hash = sha256File(manifest.manifestPath);
+  const repositoryRoot = fs.realpathSync(args.repositoryRoot);
+  if (!hash || receipt.manifestSha256 !== hash || receipt.schemaVersion !== DELIVERY_BINDING_SCHEMA_VERSION || receipt.repositoryRoot !== repositoryRoot || receipt.repositoryRoot !== manifest.repositoryRoot || receipt.repositoryRoot !== layout.repositoryRoot || receipt.epicId !== manifest.epicId || receipt.epicId !== layout.epicId || receipt.branch !== manifest.branch || receipt.branch !== layout.branch || path.resolve(receipt.worktreePath) !== path.resolve(manifest.worktreePath) || path.resolve(receipt.worktreePath) !== path.resolve(layout.worktreePath) || receipt.baselineHead !== manifest.baselineHead) throw new DeliveryPrepareError("IDENTITY_DRIFT", "delivery binding identity drift");
+}
+
+function isGitAncestor(repositoryRoot: string, base: string, descendant: string): boolean {
+  const result = spawnSync("git", ["-C", repositoryRoot, "merge-base", "--is-ancestor", base, descendant], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+  });
+  return result.status === 0;
 }
 
 /**
@@ -297,6 +368,7 @@ export function validateDeliveryBinding(args: {
   children: BdIssue[];
   head: string | undefined;
   worktreeHead?: string;
+  receipt?: DeliveryBindingReceipt;
 }): DeliveryBindingInspection {
   const { manifest, layout } = args;
   if (manifest.status !== "complete") {
@@ -352,8 +424,9 @@ export function validateDeliveryBinding(args: {
   if (!args.head || args.head !== manifest.baselineHead) {
     throw new DeliveryPrepareError("BASELINE_DRIFT", `canonical main baseline drift:expected=${manifest.baselineHead},actual=${args.head ?? "missing"}`);
   }
-  if (args.worktreeHead !== undefined && args.worktreeHead !== manifest.baselineHead) {
-    throw new DeliveryPrepareError("BASELINE_DRIFT", `initial worktree HEAD drift:expected=${manifest.baselineHead},actual=${args.worktreeHead}`);
+  if (args.receipt) validateDeliveryReceipt({ receipt: args.receipt, manifest, layout, repositoryRoot: args.repositoryRoot });
+  if (args.worktreeHead !== undefined && (!isGitAncestor(repositoryRoot, manifest.baselineHead, args.worktreeHead))) {
+    throw new DeliveryPrepareError("BASELINE_DRIFT", `epic worktree HEAD must descend from baseline:expected=${manifest.baselineHead},actual=${args.worktreeHead}`);
   }
   return {
     manifest,

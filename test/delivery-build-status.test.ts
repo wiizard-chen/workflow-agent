@@ -5,7 +5,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
-import { readDeliveryManifest, validateDeliveryBinding, type DeliveryManifest } from "../extensions/workflow/delivery.ts";
+import { cmdPaneBuild, cmdPaneStatus } from "../extensions/workflow/commands/panes.ts";
+import { readDeliveryManifest, readDeliveryBinding, validateDeliveryBinding, type DeliveryManifest } from "../extensions/workflow/delivery.ts";
 import type { BdIssue } from "../extensions/bd.ts";
 
 function sha(file: string): string { return createHash("sha256").update(fs.readFileSync(file)).digest("hex"); }
@@ -46,6 +47,49 @@ function fixture() {
 }
 function cleanup(f: { repo: string; external: string }): void { fs.rmSync(f.repo, { recursive: true, force: true }); fs.rmSync(f.external, { recursive: true, force: true }); }
 
+function commandDeps(f: ReturnType<typeof fixture>, options: { binding?: boolean; created?: boolean; head?: string; branchExists?: boolean } = {}): { deps: any; calls: any[] } {
+  const calls: any[] = [];
+  const api = {
+    PROJECT_PANES_API_VERSION: 1 as const,
+    async openProjectPane(request: any) {
+      calls.push(["open", request]);
+      return { ok: true, data: { projectRoot: f.worktreePath, binding: { paneId: "pane-1", projectRoot: f.worktreePath, herdrVersion: "herdr 0.8.0" } } };
+    },
+    async getProjectPaneStatus(request: any) {
+      calls.push(["status", request]);
+      return { ok: true, data: { state: "open", projectRoot: f.worktreePath, ownership: "verified", safeToClose: false, trust: "human-verification-required", binding: { paneId: "pane-1", projectRoot: f.worktreePath }, runtime: { paneId: "pane-1", agentStatus: "idle" } } };
+    },
+  };
+  const worktree = { path: f.worktreePath, head: options.head ?? f.baselineHead, branchRef: f.layout.branchRef, branch: f.layout.branch, epicId: f.layout.epicId, bare: false, detached: false, owned: true };
+  const deps: any = {
+    showEpic: () => ({ id: f.layout.epicId, title: "Epic", issue_type: "epic", status: "open", priority: 1, owner: null, created_at: "", updated_at: "" }),
+    children: () => f.children,
+    readyTasks: () => [{ ...f.children[0], assignee: "pi-workflow.dev" }],
+    listWorktrees: () => options.binding === false ? [] : [worktree],
+    resolveLayout: () => f.layout,
+    loadApi: async () => api,
+    run: (command: string) => command === "pi" ? { status: 0, stdout: "0.84.1\n", stderr: "" } : { status: 0, stdout: "herdr 0.8.0\n", stderr: "" },
+    env: {}, delay: async () => {}, readRunState: () => undefined, lifecycleLease: async (_cwd: string, fn: any) => await fn(),
+    readDeliveryManifest: () => f.manifest,
+    readDeliveryBinding: (file: string) => options.binding === false ? undefined : readDeliveryBinding(file),
+    branchExists: () => options.branchExists === true,
+    gitHead: () => f.baselineHead,
+    ensureWorktree: () => {
+      calls.push(["ensure"]);
+      if (!fs.existsSync(f.worktreePath)) fs.mkdirSync(f.worktreePath, { recursive: true });
+      return { ...f.layout, created: options.created ?? false, reused: !(options.created ?? false), head: options.head ?? f.baselineHead };
+    },
+  };
+  return { deps, calls };
+}
+
+function descendantCommit(repo: string, baseline: string, parent = true): string {
+  const tree = git(repo, "show", "-s", "--format=%T", baseline);
+  const args = ["commit-tree", tree, "-m", "descendant"];
+  if (parent) args.splice(2, 0, "-p", baseline);
+  return execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "test", GIT_AUTHOR_EMAIL: "test@example.invalid", GIT_COMMITTER_NAME: "test", GIT_COMMITTER_EMAIL: "test@example.invalid" } }).trim();
+}
+
 
 test("manifest-bound build/status identity accepts matching canonical Git inputs", () => {
   const f = fixture();
@@ -72,6 +116,98 @@ test("manifest binding rejects main, PRD, split, task, branch, worktree, and bas
       assert.throws(() => f.check(), (error: unknown) => (error as { code?: string }).code === expectedCode, name);
     } finally { cleanup(f); }
   }
+});
+
+test("cmdPaneBuild first-binds only a fresh exact-baseline worktree and writes an atomic manifest binding", async () => {
+  const f = fixture();
+  try {
+    fs.rmSync(f.worktreePath, { recursive: true, force: true });
+    const command = commandDeps(f, { binding: false, created: true });
+    const notifications: any[] = [];
+    const results = await cmdPaneBuild({ cwd: f.repo, ui: { notify: (message: string, level: string) => notifications.push({ message, level }) } } as any, f.layout.epicId, command.deps);
+    assert.equal(results[0].ok, true, results[0].error);
+    assert.equal(command.calls[0][0], "ensure");
+    assert.equal(command.calls.some(([name]: any[]) => name === "open"), true);
+    const binding = readDeliveryBinding(path.join(f.runtimeRoot, "delivery-binding.json"));
+    assert.equal(binding?.manifestSha256, sha(f.manifestPath));
+    assert.equal(binding?.baselineHead, f.baselineHead);
+  } finally { cleanup(f); }
+});
+
+test("cmdPaneBuild rejects every preexisting unbound branch/path before ensure or pane open", async () => {
+  for (const mode of ["branch", "path"] as const) {
+    const f = fixture();
+    try {
+      if (mode === "branch") fs.rmSync(f.worktreePath, { recursive: true, force: true });
+      if (mode === "path") fs.mkdirSync(f.worktreePath, { recursive: true });
+      const command = commandDeps(f, { binding: false, branchExists: mode === "branch" });
+      let ensured = false;
+      command.deps.ensureWorktree = () => { ensured = true; throw new Error("ensure must not run"); };
+      const results = await cmdPaneBuild({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, command.deps);
+      assert.equal(results[0].ok, false, mode);
+      assert.match(results[0].error ?? "", /preexisting (branch|path)/, mode);
+      assert.equal(ensured, false, mode);
+      assert.equal(command.calls.some(([name]: any[]) => name === "open"), false, mode);
+    } finally { cleanup(f); }
+  }
+});
+
+test("cmdPaneBuild and cmdPaneStatus reuse a bound descendant, while unrelated HEAD is drift", async () => {
+  const f = fixture();
+  try {
+    fs.rmSync(f.worktreePath, { recursive: true, force: true });
+    const first = commandDeps(f, { binding: false, created: true });
+    const firstResult = await cmdPaneBuild({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, first.deps);
+    assert.equal(firstResult[0].ok, true, firstResult[0].error);
+    const descendant = descendantCommit(f.repo, f.baselineHead);
+    const reuse = commandDeps(f, { created: false, head: descendant });
+    const reused = await cmdPaneBuild({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, reuse.deps);
+    assert.equal(reused[0].ok, true, reused[0].error);
+    const status = await cmdPaneStatus({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, reuse.deps);
+    assert.equal(status[0].ok, true, status[0].error);
+    const unrelated = descendantCommit(f.repo, f.baselineHead, false);
+    const drift = commandDeps(f, { created: false, head: unrelated });
+    const driftResult = await cmdPaneStatus({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, drift.deps);
+    assert.equal(driftResult[0].ok, false);
+    assert.match(driftResult[0].error ?? "", /BASELINE_DRIFT|descend from baseline/);
+  } finally { cleanup(f); }
+});
+
+test("cmdPaneBuild preserves a created mismatched worktree and never opens a pane", async () => {
+  const f = fixture();
+  try {
+    fs.rmSync(f.worktreePath, { recursive: true, force: true });
+    const wrong = descendantCommit(f.repo, f.baselineHead, false);
+    const command = commandDeps(f, { binding: false, created: true, head: wrong });
+    const results = await cmdPaneBuild({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, command.deps);
+    assert.equal(results[0].ok, false);
+    assert.match(results[0].error ?? "", /fresh exact-baseline/);
+    assert.equal(command.calls.some(([name]: any[]) => name === "open"), false);
+    assert.equal(fs.existsSync(f.worktreePath), true);
+    assert.equal(readDeliveryBinding(path.join(f.runtimeRoot, "delivery-binding.json")), undefined);
+  } finally { cleanup(f); }
+});
+
+test("cmdPaneStatus rejects a complete manifest with no binding receipt", async () => {
+  const f = fixture();
+  try {
+    const command = commandDeps(f, { binding: false });
+    const results = await cmdPaneStatus({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, command.deps);
+    assert.equal(results[0].ok, false);
+    assert.match(results[0].error ?? "", /without valid binding receipt/);
+  } finally { cleanup(f); }
+});
+
+test("cmdPaneBuild and cmdPaneStatus retain no-manifest E17 compatibility", async () => {
+  const f = fixture();
+  try {
+    const command = commandDeps(f);
+    command.deps.readDeliveryManifest = () => undefined;
+    const build = await cmdPaneBuild({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, command.deps);
+    assert.equal(build[0].ok, true, build[0].error);
+    const status = await cmdPaneStatus({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, command.deps);
+    assert.equal(status[0].ok, true, status[0].error);
+  } finally { cleanup(f); }
 });
 
 test("invalid external manifest is explicit, while absent manifest remains optional", () => {

@@ -15,7 +15,7 @@
     "test:v1": "node --experimental-strip-types test/workflow-logic.test.ts && node --experimental-strip-types test/workflow-split-materializer.test.ts && node --experimental-strip-types --test test/delivery-prepare.test.ts",
     "test:e17-api": "node --experimental-strip-types scripts/test-pinned-project-pane-api.mjs",
     "test:e17-worktrees": "node --experimental-strip-types --test test/epic-worktrees.test.ts",
-    "test:e17-commands": "node --experimental-strip-types --test test/pane-commands.test.ts",
+    "test:e17-commands": "node --experimental-strip-types --test test/pane-commands.test.ts test/delivery-build-status.test.ts",
     "test:e17-provenance": "node scripts/test-wfpi-project-provenance.mjs",
     "test:e31-context": "node --experimental-strip-types --test test/pane-execution.test.ts test/pane-config.test.ts",
     "test:e31-dev-contract": "node --experimental-strip-types --test test/dev-contract.test.ts",
