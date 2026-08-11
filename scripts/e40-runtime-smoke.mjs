@@ -59,6 +59,85 @@ function taskIdsReady(repo, epicId) {
   return bd.readyTasks(repo).filter((issue) => childIds.has(issue.id)).map((issue) => issue.id);
 }
 
+function artifactCount(runsRoot) {
+  try {
+    return fs.readdirSync(runsRoot, { withFileTypes: true }).filter((entry) => entry.isDirectory()).length;
+  } catch (error) {
+    if (error?.code === "ENOENT") return 0;
+    throw error;
+  }
+}
+
+function worktreeRecord(repo, worktree) {
+  const records = run("git", ["worktree", "list", "--porcelain"], repo).stdout.split(/\n\n+/).map((block) => {
+    const values = {};
+    for (const line of block.split("\n")) {
+      const separator = line.indexOf(" ");
+      if (separator > 0) values[line.slice(0, separator)] = line.slice(separator + 1);
+      else if (line) values[line] = true;
+    }
+    return values;
+  });
+  return records.find((record) => path.resolve(record.worktree || "") === path.resolve(worktree));
+}
+
+function assertBranchBinding(repo, worktree, expectedBranch, expectedHead) {
+  assert.equal(run("git", ["symbolic-ref", "--short", "HEAD"], worktree).stdout.trim(), expectedBranch, "worktree must remain attached to epic branch");
+  const record = worktreeRecord(repo, worktree);
+  assert.ok(record, "git worktree record must exist");
+  assert.equal(record.branch, `refs/heads/${expectedBranch}`, "git worktree record branch must bind expected branch");
+  assert.equal(record.HEAD, expectedHead, "git worktree record HEAD must be reviewed final HEAD");
+  assert.equal(run("git", ["rev-parse", "--verify", `refs/heads/${expectedBranch}`], repo).stdout.trim(), expectedHead, "epic branch ref must equal reviewed final HEAD");
+  assert.equal(run("git", ["rev-parse", "HEAD"], worktree).stdout.trim(), expectedHead, "reviewed final HEAD must equal worktree HEAD");
+}
+
+function quietRunSnapshot(context, repo, taskId, runsRoot) {
+  const state = readPaneRunState(context);
+  return {
+    runId: state?.runId,
+    artifactCount: artifactCount(runsRoot),
+    taskStatus: bd.show(repo, taskId).status,
+    nextCount: commandsSent.filter((command) => command.startsWith("/wf next")).length,
+  };
+}
+
+async function closePaneAndVerify(root, knownPaneId, repo) {
+  if (!root) return false;
+  let api = paneApi;
+  try {
+    api ??= await loadProjectPanesApi();
+    paneApi = api;
+    const status = await api.getProjectPaneStatus({ cwd: root });
+    if (status?.ok && status.data?.state !== "absent") {
+      const closed = await api.closeProjectPane({ cwd: root, requireIdle: false });
+      if (!closed?.ok) throw new Error(`public pane close failed:${closed.error?.code ?? "unknown"}:${closed.error?.message ?? "unknown"}`);
+    }
+    const after = await api.getProjectPaneStatus({ cwd: root });
+    const bindingAfter = api.readProjectPaneBinding(root);
+    if (!after?.ok || after.data?.state !== "absent" || bindingAfter) throw new Error("pane/binding still present after public cleanup");
+    if (knownPaneId && run("herdr", ["pane", "get", knownPaneId], repo, true).status === 0) throw new Error("pane still present after public cleanup");
+    return true;
+  } catch (error) {
+    if (knownPaneId) {
+      run("herdr", ["pane", "close", knownPaneId], repo, true);
+      try {
+        const after = await api?.getProjectPaneStatus({ cwd: root });
+        if (after?.ok && after.data?.state === "absent" && !api?.readProjectPaneBinding(root) && run("herdr", ["pane", "get", knownPaneId], repo, true).status !== 0) return true;
+      } catch { /* retain false and report the truthful cleanup state */ }
+    }
+    return false;
+  }
+}
+
+async function assertQuietWindow(context, repo, taskId, runsRoot, expected, durationMs = 5_500) {
+  const deadline = Date.now() + durationMs;
+  while (Date.now() < deadline) {
+    assert.deepEqual(quietRunSnapshot(context, repo, taskId, runsRoot), expected, "no-auto-next quiet window changed runtime state");
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  assert.deepEqual(quietRunSnapshot(context, repo, taskId, runsRoot), expected, "no-auto-next quiet window final state");
+}
+
 function cleanTree(repo) {
   return run("git", ["status", "--porcelain=v1", "--untracked-files=all", "--", ".", ":(exclude).pi-subagents", ":(exclude).pi-subagents/**"], repo).stdout.trim();
 }
@@ -82,8 +161,9 @@ let branch;
 let epicId;
 let taskIds = [];
 let layout;
+let paneApi;
 const commandsSent = [];
-const cleanup = { pane: true, worktree: true, branch: true, runtime: true, worktreeBase: true, root: false };
+const cleanup = { pane: false, worktree: false, branch: false, runtime: false, worktreeBase: false, root: false };
 const notifications = [];
 let mainBaseline;
 
@@ -129,7 +209,16 @@ try {
     "",
     "Approval status: checked-approved",
     "Approval authority: deterministic runtime smoke fixture",
-    "This fixture is intentionally immutable during the run.",
+    "",
+    "## Requirements",
+    "- Task 01 MUST export multiply(a, b) from src/math.js and return a * b.",
+    "- Task 01 MUST add src/banner.txt whose exact bytes are `E40 integrated` followed by one trailing newline.",
+    "- Task 01 MUST update behavioral tests and run `npm test`; those tests MUST independently assert multiply(6, 7) equals 42 and the banner text is exactly `E40 integrated`.",
+    "- Task 02 MUST export subtract(a, b) from src/math.js and return a - b.",
+    "- Task 02 MUST preserve add and multiply behavior, and its behavioral tests MUST independently assert add(2, 3) equals 5, multiply(6, 7) equals 42, and subtract(9, 4) equals 5.",
+    "- Task 02 MUST run `npm test` and leave the exact banner requirement from Task 01 preserved.",
+    "- Task 02 depends on Task 01 and MUST NOT start before Task 01 is reviewed and closed.",
+    "- Each task MUST be independently acceptance-verifiable by its own behavioral tests; final verification MUST assert both task commits and the complete two-task result.",
     "",
   ].join("\n"));
   saveState(workflow);
@@ -148,8 +237,9 @@ try {
           "Implement only this task.",
           "- Update src/math.js to export multiply(a, b) returning a * b.",
           "- Add src/banner.txt containing exactly `E40 integrated` and one trailing newline.",
-          "- Do not modify tests, package.json, .workflow, .beads, or .pi-subagents.",
-          "- Run npm test.",
+          "- Update test/math.test.js with behavioral assertions for add(2, 3) === 5, multiply(6, 7) === 42, and the exact banner bytes/text `E40 integrated`.",
+          "- Run npm test; this task's acceptance must pass independently before review.",
+          "- Do not modify package.json, .workflow, .beads, or .pi-subagents.",
           "",
         ].join("\n"),
       },
@@ -158,10 +248,11 @@ try {
         title: "Implement subtract",
         depends_on: ["01"],
         spec: [
-          "Implement only this task after task 01 is closed.",
-          "- Update src/math.js to export subtract(a, b) returning a - b; preserve add and multiply.",
-          "- Do not modify tests, package.json, .workflow, .beads, or .pi-subagents.",
-          "- Run npm test.",
+          "Implement only this task after task 01 is closed and reviewed.",
+          "- Update src/math.js to export subtract(a, b) returning a - b; preserve add and multiply exactly.",
+          "- Update test/math.test.js with final behavioral assertions for add(2, 3) === 5, multiply(6, 7) === 42, subtract(9, 4) === 5, and the exact banner bytes/text `E40 integrated`.",
+          "- Run npm test; this task's acceptance must pass independently and retain Task 01 acceptance.",
+          "- Do not modify package.json, .workflow, .beads, or .pi-subagents.",
           "",
         ].join("\n"),
       },
@@ -185,6 +276,7 @@ try {
   assert.deepEqual(prepared.manifest.assignment.assignedTaskIds, taskIds);
   assert.deepEqual(prepared.manifest.assignment.pendingTaskIds, []);
   layout = prepared.manifest;
+  assert.equal(layout.branch, `epic/${epicId}`);
   assert.equal(run("git", ["rev-parse", "HEAD"], repo).stdout.trim(), mainBaseline, "prepare must not mutate main");
 
   const ctx = { cwd: repo, ui: { notify: (message, level) => notifications.push({ level, message }) } };
@@ -200,8 +292,8 @@ try {
   cleanup.branch = false;
   assert.ok(worktreePath && branch);
 
-  const api = await loadProjectPanesApi();
-  const binding = api.readProjectPaneBinding(worktreePath);
+  paneApi = await loadProjectPanesApi();
+  const binding = paneApi.readProjectPaneBinding(worktreePath);
   assert.ok(binding);
   paneId = binding.paneId;
   cleanup.pane = false;
@@ -235,6 +327,23 @@ try {
     assert.equal(run("git", ["rev-parse", "HEAD^"], worktreePath).stdout.trim(), expectedBase);
     assert.equal(run("git", ["log", "-1", "--format=%s"], worktreePath).stdout.trim(), `wf task ${taskId} (run=${active.runId})`);
     assert.equal(run("npm", ["test"], worktreePath).status, 0);
+    const testSource = fs.readFileSync(path.join(worktreePath, "test", "math.test.js"), "utf8");
+    const mathSource = fs.readFileSync(path.join(worktreePath, "src", "math.js"), "utf8");
+    assert.match(mathSource, /export function add\s*\(/);
+    assert.match(testSource, /add\(2,\s*3\)/);
+    if (taskId === taskIds[0]) {
+      assert.match(mathSource, /export function multiply\s*\(/);
+      assert.equal(fs.readFileSync(path.join(worktreePath, "src", "banner.txt"), "utf8"), "E40 integrated\n");
+      assert.match(testSource, /multiply\(6,\s*7\)/);
+      assert.match(testSource, /E40 integrated/);
+    } else {
+      assert.match(mathSource, /export function multiply\s*\(/);
+      assert.match(mathSource, /export function subtract\s*\(/);
+      assert.match(testSource, /multiply\(6,\s*7\)/);
+      assert.match(testSource, /subtract\(9,\s*4\)/);
+      assert.equal(fs.readFileSync(path.join(worktreePath, "src", "banner.txt"), "utf8"), "E40 integrated\n");
+    }
+    assertBranchBinding(repo, worktreePath, branch, integrated.commitSha);
     assert.equal(cleanTree(worktreePath), "");
     assert.equal(run("git", ["merge-base", "--is-ancestor", expectedBase, integrated.commitSha], worktreePath).status, 0);
     assert.equal(bd.show(repo, taskId).status, "open");
@@ -259,6 +368,11 @@ try {
   assert.equal(bd.show(repo, taskIds[0]).status, "closed");
   assert.deepEqual(taskIdsReady(repo, epicId), [taskIds[1]]);
   assert.equal(readPaneRunState(context)?.runId, reviewOne.runId, "review must not start another task");
+  const quietBaseline = quietRunSnapshot(context, repo, taskIds[1], context.runsRoot);
+  assert.equal(quietBaseline.runId, reviewOne.runId, "latest run must remain review 01 during quiet window");
+  assert.equal(quietBaseline.taskStatus, "open", "task 02 must remain open before explicit next");
+  assert.equal(quietBaseline.nextCount, 1, "only task 01 next command has been sent before the explicit task 02 next");
+  await assertQuietWindow(context, repo, taskIds[1], context.runsRoot, quietBaseline);
 
   const second = await runOne(taskIds[1], first.integrated.commitSha);
   const reviewTwoCommand = `/wf review ${taskIds[1]}`;
@@ -278,6 +392,7 @@ try {
   assert.equal(run("git", ["rev-parse", "HEAD"], repo).stdout.trim(), mainBaseline);
   assert.equal(run("git", ["rev-parse", "HEAD"], worktreePath).stdout.trim(), second.integrated.commitSha);
   assert.equal(run("git", ["rev-parse", "HEAD^"], worktreePath).stdout.trim(), first.integrated.commitSha);
+  assertBranchBinding(repo, worktreePath, branch, second.integrated.commitSha);
   assert.equal(run("git", ["log", "--format=%s", "--max-count=2"], worktreePath).stdout.trim(), [
     `wf task ${taskIds[1]} (run=${second.active.runId})`,
     `wf task ${taskIds[0]} (run=${first.active.runId})`,
@@ -295,19 +410,22 @@ try {
   assert.equal(commandsSent.filter((command) => command.startsWith("/wf review")).length, 2);
 
   await waitUntil("pane idle", async () => {
-    const paneStatus = await api.getProjectPaneStatus({ cwd: worktreePath });
+    const paneStatus = await paneApi.getProjectPaneStatus({ cwd: worktreePath });
     return paneStatus.ok && paneStatus.data.runtime?.agentStatus === "idle" && paneStatus.data.safeToClose ? paneStatus : undefined;
   }, 120_000);
   const closed = await cmdPaneClose(ctx, epicId);
   assert.equal(closed[0].ok, true, closed[0].error);
   assert.equal(fs.existsSync(worktreePath), true, "close preserves reviewed worktree");
+  const closedStatus = await paneApi.getProjectPaneStatus({ cwd: worktreePath });
+  assert.ok(closedStatus.ok && closedStatus.data.state === "absent", "formal close must remove pane binding");
+  assert.equal(paneApi.readProjectPaneBinding(worktreePath), undefined, "formal close must remove public binding");
   assert.notEqual(run("herdr", ["pane", "get", paneId], repo, true).status, 0);
   cleanup.pane = true;
 
   const herdrVersion = run("herdr", ["--version"], repo).stdout.trim();
   console.log(JSON.stringify({
     ok: true,
-    versions: { pi: actualPiVersion, herdr: herdrVersion, piSubagentsCommit: PINNED_PI_SUBAGENTS_COMMIT, projectPanesApi: api.PROJECT_PANES_API_VERSION },
+    versions: { pi: actualPiVersion, herdr: herdrVersion, piSubagentsCommit: PINNED_PI_SUBAGENTS_COMMIT, projectPanesApi: paneApi.PROJECT_PANES_API_VERSION },
     epicId, taskIds, baseline: mainBaseline, branch, worktreePath, paneId,
     approvedPrd: { path: prdPath, checked: true },
     split: { productionMaterializer: true, taskCount: 2, dependency: `${taskIds[1]} blocks on ${taskIds[0]}` },
@@ -321,25 +439,41 @@ try {
   if (paneId) console.error(`\n--- E40 pane output ---\n${paneText(paneId, repo, "1200")}\n--- end pane output ---`);
   throw error;
 } finally {
-  if (paneId && !cleanup.pane) {
-    run("herdr", ["pane", "close", paneId], repo, true);
+  const cleanupRoot = worktreePath || layout?.worktreePath;
+  if (!cleanup.pane && cleanupRoot && fs.existsSync(repo)) {
+    cleanup.pane = await closePaneAndVerify(cleanupRoot, paneId, repo);
+  } else if (!cleanupRoot) {
     cleanup.pane = true;
   }
-  if (worktreePath && fs.existsSync(repo)) {
-    run("git", ["worktree", "remove", "--force", worktreePath], repo, true);
-    cleanup.worktree = !fs.existsSync(worktreePath);
+  const cleanupWorktree = worktreePath || layout?.worktreePath;
+  if (cleanupWorktree && fs.existsSync(repo)) {
+    if (fs.existsSync(cleanupWorktree) || worktreeRecord(repo, cleanupWorktree)) {
+      run("git", ["worktree", "remove", "--force", cleanupWorktree], repo, true);
+    }
+    cleanup.worktree = !fs.existsSync(cleanupWorktree) && !worktreeRecord(repo, cleanupWorktree);
+  } else {
+    cleanup.worktree = true;
   }
-  if (branch && fs.existsSync(repo)) {
-    run("git", ["branch", "-D", branch], repo, true);
-    cleanup.branch = run("git", ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], repo, true).status !== 0;
+  const cleanupBranch = branch || layout?.branch;
+  if (cleanupBranch && fs.existsSync(repo)) {
+    if (run("git", ["show-ref", "--verify", "--quiet", `refs/heads/${cleanupBranch}`], repo, true).status === 0) {
+      run("git", ["branch", "-D", cleanupBranch], repo, true);
+    }
+    cleanup.branch = run("git", ["show-ref", "--verify", "--quiet", `refs/heads/${cleanupBranch}`], repo, true).status !== 0;
+  } else {
+    cleanup.branch = true;
   }
   if (layout?.runtimeRoot) {
     fs.rmSync(layout.runtimeRoot, { recursive: true, force: true });
     cleanup.runtime = !fs.existsSync(layout.runtimeRoot);
+  } else {
+    cleanup.runtime = true;
   }
   if (layout?.worktreeBase) {
     fs.rmSync(layout.worktreeBase, { recursive: true, force: true });
     cleanup.worktreeBase = !fs.existsSync(layout.worktreeBase);
+  } else {
+    cleanup.worktreeBase = true;
   }
   fs.rmSync(canonicalRoot, { recursive: true, force: true });
   cleanup.root = !fs.existsSync(canonicalRoot);
