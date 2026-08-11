@@ -12,7 +12,7 @@
   ],
   "scripts": {
     "setup": "bash scripts/setup.sh",
-    "test:v1": "node --experimental-strip-types test/workflow-logic.test.ts && node --experimental-strip-types test/workflow-split-materializer.test.ts",
+    "test:v1": "node --experimental-strip-types test/workflow-logic.test.ts && node --experimental-strip-types test/workflow-split-materializer.test.ts && node --experimental-strip-types --test test/delivery-prepare.test.ts",
     "test:e17-api": "node --experimental-strip-types scripts/test-pinned-project-pane-api.mjs",
     "test:e17-worktrees": "node --experimental-strip-types --test test/epic-worktrees.test.ts",
     "test:e17-commands": "node --experimental-strip-types --test test/pane-commands.test.ts",

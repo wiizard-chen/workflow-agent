@@ -11,6 +11,7 @@ import {
   cmdAbort, cmdAnalyze, cmdBug, cmdDone, cmdExecute, cmdNew, cmdPlan,
   cmdPrd, cmdResearch, cmdOracle, cmdResume, cmdStatus, cmdTask, cmdVerify,
   cmdPaneBuild, cmdPaneStatus, cmdPaneClose, cmdPaneNext, cmdPaneReview, cmdPaneVerify,
+  cmdPrepare,
   confirmAndSaveSuggestedVerifyCommand,
 } from "./commands.ts";
 import {
@@ -266,9 +267,9 @@ export default function workflowExtension(pi: ExtensionAPI): void {
 
   // Commands (always registered — there's only one session now, no WF_ROLE split).
   pi.registerCommand("wf", {
-      description: "workflow 流水线:new / research / analyze / prd / oracle / build / next / review / status / close / verify / execute / resume / bug / task / done / abort",
+      description: "workflow 流水线:new / research / analyze / prd / oracle / prepare / build / next / review / status / close / verify / execute / resume / bug / task / done / abort",
       getArgumentCompletions: (prefix: string) => {
-        const subs = ["new", "research", "analyze", "prd", "oracle", "build", "next", "review", "status", "close", "verify", "execute", "resume", "bug", "task", "done", "abort", "help"];
+        const subs = ["new", "research", "analyze", "prd", "oracle", "prepare", "build", "next", "review", "status", "close", "verify", "execute", "resume", "bug", "task", "done", "abort", "help"];
         const f = subs.filter((s) => s.startsWith(prefix));
         return f.length ? f.map((s) => ({ value: s, label: s })) : null;
       },
@@ -288,6 +289,7 @@ export default function workflowExtension(pi: ExtensionAPI): void {
             await cmdAnalyze(pi, ctx); break;
           }
           case "build": await cmdPaneBuild(ctx, rest); break;
+          case "prepare": cmdPrepare(ctx, rest); break;
           case "next": await cmdPaneNext(ctx, rest, pi.events); break;
           case "review": await cmdPaneReview(ctx, rest, pi.events); break;
           case "status": {
@@ -325,6 +327,7 @@ export default function workflowExtension(pi: ExtensionAPI): void {
               "/execute [prd路径]      进入 build;要求非空验证命令",
               "/execute --dry-run      只拆 task + 汇报计划,不派 dev",
               "/wf build <epic...>     创建/复用 external worktree,打开可见 Herdr pane,显示 ready task；不启动 role",
+              "/wf prepare <epicId>     校验 PRD/split/Beads 图，生成 external delivery manifest 并路由全部 task；不创建 worktree/pane、不启动 role、不改 Git",
               "/wf next <taskId>       仅在 owned epic pane root 原子 claim 并前台启动一个 V2 no-commit dev",
               "/wf review <taskId>     仅在 task integration 后前台启动一个 structured reviewer；pass 才 close task",
               "/wf status [epic...]   显示 pane/worktree/branch/runtime/trust/ready；无参数兼容当前 workflow status",
