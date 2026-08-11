@@ -61,6 +61,7 @@ function commandDeps(f: ReturnType<typeof fixture>, options: { binding?: boolean
     },
   };
   const worktree = { path: f.worktreePath, head: options.head ?? f.baselineHead, branchRef: f.layout.branchRef, branch: f.layout.branch, epicId: f.layout.epicId, bare: false, detached: false, owned: true };
+  let worktreeEnsured = options.binding !== false;
   const deps: any = {
     showEpic: () => ({ id: f.layout.epicId, title: "Epic", issue_type: "epic", status: "open", priority: 1, owner: null, created_at: "", updated_at: "" }),
     children: () => f.children,
@@ -72,10 +73,11 @@ function commandDeps(f: ReturnType<typeof fixture>, options: { binding?: boolean
     env: {}, delay: async () => {}, readRunState: () => undefined, lifecycleLease: async (_cwd: string, fn: any) => await fn(),
     readDeliveryManifest: () => f.manifest,
     readDeliveryBinding: (file: string) => options.binding === false ? undefined : readDeliveryBinding(file),
-    branchExists: () => options.branchExists ?? options.binding !== false,
+    branchExists: () => options.branchExists ?? worktreeEnsured,
     gitHead: () => f.baselineHead,
     ensureWorktree: () => {
       calls.push(["ensure"]);
+      worktreeEnsured = true;
       if (!fs.existsSync(f.worktreePath)) fs.mkdirSync(f.worktreePath, { recursive: true });
       return { ...f.layout, created: options.created ?? false, reused: !(options.created ?? false), head: options.head ?? f.baselineHead };
     },
@@ -287,5 +289,80 @@ test("status reports bound branch deletion as drift instead of absent progress",
     const result = await cmdPaneStatus({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, command.deps);
     assert.equal(result[0].ok, false);
     assert.match(result[0].error ?? "", /bound branch is missing/);
+  } finally { cleanup(f); }
+});
+
+test("build fails closed when prepare owns the external delivery lock before manifest publication", async () => {
+  const f = fixture();
+  try {
+    fs.rmSync(f.manifestPath);
+    const lock = path.join(f.runtimeRoot, "delivery.lock");
+    fs.writeFileSync(lock, "prepare\n");
+    const command = commandDeps(f, { binding: false });
+    command.deps.readDeliveryManifest = () => undefined;
+    let ensured = false;
+    command.deps.ensureWorktree = () => { ensured = true; throw new Error("ensure must not run while locked"); };
+    const result = await cmdPaneBuild({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, command.deps);
+    assert.equal(result[0].ok, false);
+    assert.match(result[0].error ?? "", /LOCKED|locked|锁定/);
+    assert.equal(ensured, false);
+    assert.equal(command.calls.some(([name]: any[]) => name === "open"), false);
+  } finally { cleanup(f); }
+});
+
+test("build does not downgrade when a manifest appears or disappears during its locked interleaving", async () => {
+  {
+    const f = fixture();
+    try {
+      fs.rmSync(f.manifestPath);
+      let published: DeliveryManifest | undefined;
+      const command = commandDeps(f, { binding: false, created: false });
+      command.deps.readDeliveryManifest = () => published;
+      command.deps.ensureWorktree = () => {
+        published = f.manifest;
+        fs.mkdirSync(f.worktreePath, { recursive: true });
+        return { ...f.layout, created: false, reused: true, head: f.baselineHead };
+      };
+      const result = await cmdPaneBuild({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, command.deps);
+      assert.equal(result[0].ok, false);
+      assert.match(result[0].error ?? "", /manifest appeared|unbound pane open/);
+      assert.equal(command.calls.some(([name]: any[]) => name === "open"), false);
+    } finally { cleanup(f); }
+  }
+  {
+    const f = fixture();
+    try {
+      let published: DeliveryManifest | undefined = f.manifest;
+      const command = commandDeps(f, { binding: false });
+      command.deps.readDeliveryManifest = () => {
+        const value = published;
+        published = undefined;
+        return value;
+      };
+      command.deps.ensureWorktree = () => { throw new Error("ensure must not run after manifest disappearance"); };
+      const result = await cmdPaneBuild({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, command.deps);
+      assert.equal(result[0].ok, false);
+      assert.match(result[0].error ?? "", /消失|disappeared/);
+      assert.equal(command.calls.some(([name]: any[]) => name === "open"), false);
+    } finally { cleanup(f); }
+  }
+});
+
+test("manifest-bound build rechecks branch existence after ensure and before pane open", async () => {
+  const f = fixture();
+  try {
+    persistDeliveryBinding(path.join(f.runtimeRoot, "delivery-binding.json"), createDeliveryBinding(f.manifest));
+    let branchPresent = true;
+    const command = commandDeps(f, { binding: true });
+    command.deps.branchExists = () => branchPresent;
+    command.deps.ensureWorktree = () => {
+      branchPresent = false;
+      fs.mkdirSync(f.worktreePath, { recursive: true });
+      return { ...f.layout, created: false, reused: true, head: f.baselineHead };
+    };
+    const result = await cmdPaneBuild({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, command.deps);
+    assert.equal(result[0].ok, false);
+    assert.match(result[0].error ?? "", /bound branch is missing/);
+    assert.equal(command.calls.some(([name]: any[]) => name === "open"), false);
   } finally { cleanup(f); }
 });

@@ -7,6 +7,7 @@ import { ensureEpicWorktree, ensureBoundEpicWorktree, createFreshEpicWorktree, l
 import { paneRunBlocksClose, readPaneRunState, resolveCurrentEpicPane, withPaneLifecycleLease, type PaneRunState } from "../pane-execution.ts";
 import { loadProjectPanesApi } from "../project-pane-api.ts";
 import { readDeliveryManifest, readDeliveryBinding, createDeliveryBinding, deliveryBindingPath, persistDeliveryBinding, validateDeliveryBinding, withDeliveryLifecycleLease, type DeliveryBindingInspection, type DeliveryBindingReceipt, type DeliveryManifest } from "../delivery.ts";
+import { sha256File } from "../runtime.ts";
 
 export const TESTED_PI_VERSION = "0.84.1";
 export const TESTED_HERDR_VERSION = "0.8.0";
@@ -249,6 +250,20 @@ function notifyResults(ctx: ExtensionCommandContext, title: string, results: Epi
   ctx.ui.notify(`${title}\n${body}`, failures.length ? "warning" : "info");
 }
 
+function deliveryManifestSnapshot(manifest: DeliveryManifest): { hash?: string; identity: string } {
+  return { hash: sha256File(manifest.manifestPath), identity: JSON.stringify(manifest) };
+}
+
+function requireStableDeliveryManifest(expected: DeliveryManifest, actual: DeliveryManifest | undefined, phase: string): DeliveryManifest {
+  if (!actual) throw new Error(`delivery manifest 在 ${phase} 消失，拒绝继续`);
+  const before = deliveryManifestSnapshot(expected);
+  const after = deliveryManifestSnapshot(actual);
+  if (before.hash !== after.hash || before.identity !== after.identity) {
+    throw new Error(`delivery manifest 在 ${phase} 发生 hash/identity drift`);
+  }
+  return actual;
+}
+
 export async function cmdPaneBuild(ctx: ExtensionCommandContext, args: string, overrides: Partial<PaneCommandDeps> = {}): Promise<EpicPaneCommandResult[]> {
   const epicIds = parseEpicIds(args);
   if (epicIds.length === 0) {
@@ -268,85 +283,126 @@ export async function cmdPaneBuild(ctx: ExtensionCommandContext, args: string, o
       const epic = requireEpic(deps, repositoryRoot, epicId, false);
       const runtimeRoot = path.join(layout.worktreeBase, ".pi-workflow-runtime", layout.epicId);
       const deliveryBuild = async () => {
-      const children = deps.children(repositoryRoot, epicId);
-      const tasks = readyForEpic(deps, repositoryRoot, epicId);
-      const manifest = deps.readDeliveryManifest(layout);
-      let delivery: DeliveryBindingInspection | undefined;
-      let binding: DeliveryBindingReceipt | undefined;
-      if (manifest) {
-        const bindingFile = deliveryBindingPath(manifest);
-        binding = deps.readDeliveryBinding?.(bindingFile);
-        if (binding) {
-          // A bound delivery may only reuse its still-existing branch. If the
-          // worktree disappeared, the helper attaches that existing ref; it
-          // never recreates a deleted branch from main.
-          delivery = inspectDelivery(deps, layout, children, undefined, binding);
-        } else {
-          inspectDelivery(deps, layout, children);
-          assertFirstDeliveryBindIsFresh(deps, layout);
+        const children = deps.children(repositoryRoot, epicId);
+        const tasks = readyForEpic(deps, repositoryRoot, epicId);
+        // The lease is deliberately acquired before this first read. Re-read at
+        // the ensure boundary so an appearing manifest takes the bound path,
+        // while a disappearing/changing manifest fails closed.
+        let manifest = deps.readDeliveryManifest(layout);
+        const firstManifest = manifest;
+        let firstSnapshot = manifest ? deliveryManifestSnapshot(manifest) : undefined;
+        const beforeEnsure = deps.readDeliveryManifest(layout);
+        if (firstManifest) {
+          manifest = requireStableDeliveryManifest(firstManifest, beforeEnsure, "generic ensure 前");
+          firstSnapshot = deliveryManifestSnapshot(manifest);
+        } else if (beforeEnsure) {
+          manifest = beforeEnsure;
+          firstSnapshot = deliveryManifestSnapshot(manifest);
         }
-      }
-      const worktree = manifest
-        ? (binding
-          ? (deps.recreateBoundWorktree?.(repositoryRoot, epicId) ?? deps.ensureWorktree(repositoryRoot, epicId))
-          : (deps.bindFreshWorktree?.(repositoryRoot, epicId, manifest.baselineHead) ?? deps.ensureWorktree(repositoryRoot, epicId)))
-        : deps.ensureWorktree(repositoryRoot, epicId);
-      let boundDelivery = delivery;
-      if (manifest) {
-        if (worktree.branch !== layout.branch || path.resolve(worktree.worktreePath) !== path.resolve(layout.worktreePath) || path.resolve(worktree.repositoryRoot) !== path.resolve(layout.repositoryRoot)) {
-          throw new Error(`delivery worktree identity drift:expected=${layout.worktreePath}/${layout.branch},actual=${worktree.worktreePath}/${worktree.branch}`);
-        }
-        if (!binding) {
-          if (!worktree.created || worktree.reused || worktree.head !== manifest.baselineHead) {
-            throw new Error(`delivery 首次绑定要求 fresh exact-baseline worktree:created=${worktree.created},reused=${worktree.reused},expected=${manifest.baselineHead},actual=${worktree.head}`);
+
+        let delivery: DeliveryBindingInspection | undefined;
+        let binding: DeliveryBindingReceipt | undefined;
+        if (manifest) {
+          if (!firstSnapshot) throw new Error("delivery manifest snapshot unavailable");
+          const current = requireStableDeliveryManifest(manifest, deps.readDeliveryManifest(layout), "ensure 前");
+          const currentSnapshot = deliveryManifestSnapshot(current);
+          if (currentSnapshot.hash !== firstSnapshot.hash || currentSnapshot.identity !== firstSnapshot.identity) {
+            throw new Error("delivery manifest 在 ensure 前发生 hash/identity drift");
           }
-          const createdBinding = deps.createDeliveryBinding?.(manifest);
-          if (!createdBinding || !deps.persistDeliveryBinding) throw new Error("delivery binding persistence unavailable");
-          deps.persistDeliveryBinding(deliveryBindingPath(manifest), createdBinding);
-          binding = createdBinding;
+          manifest = current;
+          const bindingFile = deliveryBindingPath(manifest);
+          binding = deps.readDeliveryBinding?.(bindingFile);
+          if (binding) {
+            // A bound delivery may only reuse its still-existing branch. If the
+            // worktree disappeared, the helper attaches that existing ref; it
+            // never recreates a deleted branch from main.
+            delivery = inspectDelivery(deps, layout, children, undefined, binding);
+          } else {
+            inspectDelivery(deps, layout, children);
+            assertFirstDeliveryBindIsFresh(deps, layout);
+          }
         }
-        boundDelivery = inspectDelivery(deps, layout, children, worktree.head, binding);
-      }
-      const opened = await api.openProjectPane({ cwd: worktree.worktreePath, focus: true });
-      if (!opened?.ok) throw new Error(publicError(opened));
-      const openedHerdrVersion = versionFrom(opened.data?.binding?.herdrVersion ?? "");
-      if (openedHerdrVersion && openedHerdrVersion !== TESTED_HERDR_VERSION) {
-        throw new Error(`pane binding Herdr 版本漂移:${openedHerdrVersion}`);
-      }
-      const status = await statusPostcondition(api, worktree.worktreePath, deps);
-      if (!status?.ok) throw new Error(publicError(status));
-      if (status.data.state !== "open" || status.data.ownership !== "verified") {
-        throw new Error(`open postcondition 失败:state=${status.data.state},ownership=${status.data.ownership}`);
-      }
-      const paneId = assertPaneIdentity(status.data, worktree.worktreePath, opened.data?.binding?.paneId);
-      const summary = [
-        `✓ ${epicId} ${epic.title}`,
-        `  worktree:${worktree.worktreePath} (${worktree.created ? "created" : "reused"})`,
-        `  branch:${worktree.branch}`,
-        `  pane:${paneId} state=open agent=${status.data.runtime?.agentStatus ?? "unknown"}`,
-        `  trust:${status.data.trust} — 请在可见 pane 中人工确认 Trust/提示；本命令不会启动 role。`,
-        ...(boundDelivery ? [
-          `  delivery:${boundDelivery.manifest.status} baseline=${boundDelivery.manifest.baselineHead}`,
-          `  identity:prd=${boundDelivery.prdSha256.slice(0, 8)} split=${boundDelivery.splitSha256.slice(0, 8)} tasks=${boundDelivery.closedTaskCount}/${boundDelivery.totalTaskCount}`,
-        ] : []),
-        ...readyLines(tasks),
-      ].join("\n");
-      results.push({
-        epicId, ok: true, summary, worktreePath: worktree.worktreePath, branch: worktree.branch,
-        paneState: status.data.state, agentStatus: status.data.runtime?.agentStatus, trust: status.data.trust,
-        readyTaskIds: tasks.map((task) => task.id),
-        ...(boundDelivery ? {
-          deliveryStatus: boundDelivery.manifest.status,
-          deliveryBaseline: boundDelivery.manifest.baselineHead,
-          deliveryPrdSha256: boundDelivery.prdSha256,
-          deliverySplitSha256: boundDelivery.splitSha256,
-          deliveryClosedTaskCount: boundDelivery.closedTaskCount,
-          deliveryTotalTaskCount: boundDelivery.totalTaskCount,
-        } : {}),
-      });
+
+        const beforeWorktree = deps.readDeliveryManifest(layout);
+        if (manifest) {
+          manifest = requireStableDeliveryManifest(manifest, beforeWorktree, "ensure 调用前");
+        } else if (beforeWorktree) {
+          throw new Error("delivery manifest appeared immediately before manual ensure; refusing downgrade");
+        }
+        const worktree = manifest
+          ? (binding
+            ? (deps.recreateBoundWorktree?.(repositoryRoot, epicId) ?? deps.ensureWorktree(repositoryRoot, epicId))
+            : (deps.bindFreshWorktree?.(repositoryRoot, epicId, manifest.baselineHead) ?? deps.ensureWorktree(repositoryRoot, epicId)))
+          : deps.ensureWorktree(repositoryRoot, epicId);
+        let boundDelivery = delivery;
+        if (manifest) {
+          if (worktree.branch !== layout.branch || path.resolve(worktree.worktreePath) !== path.resolve(layout.worktreePath) || path.resolve(worktree.repositoryRoot) !== path.resolve(layout.repositoryRoot)) {
+            throw new Error(`delivery worktree identity drift:expected=${layout.worktreePath}/${layout.branch},actual=${worktree.worktreePath}/${worktree.branch}`);
+          }
+          if (!binding) {
+            if (!worktree.created || worktree.reused || worktree.head !== manifest.baselineHead) {
+              throw new Error(`delivery 首次绑定要求 fresh exact-baseline worktree:created=${worktree.created},reused=${worktree.reused},expected=${manifest.baselineHead},actual=${worktree.head}`);
+            }
+            const createdBinding = deps.createDeliveryBinding?.(manifest);
+            if (!createdBinding || !deps.persistDeliveryBinding) throw new Error("delivery binding persistence unavailable");
+            deps.persistDeliveryBinding(deliveryBindingPath(manifest), createdBinding);
+            binding = createdBinding;
+          }
+          boundDelivery = inspectDelivery(deps, layout, children, worktree.head, binding);
+          // Reconcile the manifest and branch after ensure/binding validation,
+          // immediately before opening the external pane.
+          manifest = requireStableDeliveryManifest(manifest, deps.readDeliveryManifest(layout), "pane open 前");
+          if (deps.branchExists && !deps.branchExists(repositoryRoot, layout.branchRef)) {
+            throw new Error(`delivery branch drift: bound branch is missing:${layout.branch}`);
+          }
+          boundDelivery = inspectDelivery(deps, layout, children, worktree.head, binding);
+        } else if (deps.readDeliveryManifest(layout)) {
+          // A manual build must not downgrade a manifest that appeared during
+          // ensure; it is safer to leave the worktree unopened and fail closed.
+          throw new Error("delivery manifest appeared during manual build; refusing unbound pane open");
+        }
+        const opened = await api.openProjectPane({ cwd: worktree.worktreePath, focus: true });
+        if (!opened?.ok) throw new Error(publicError(opened));
+        const openedHerdrVersion = versionFrom(opened.data?.binding?.herdrVersion ?? "");
+        if (openedHerdrVersion && openedHerdrVersion !== TESTED_HERDR_VERSION) {
+          throw new Error(`pane binding Herdr 版本漂移:${openedHerdrVersion}`);
+        }
+        const status = await statusPostcondition(api, worktree.worktreePath, deps);
+        if (!status?.ok) throw new Error(publicError(status));
+        if (status.data.state !== "open" || status.data.ownership !== "verified") {
+          throw new Error(`open postcondition 失败:state=${status.data.state},ownership=${status.data.ownership}`);
+        }
+        const paneId = assertPaneIdentity(status.data, worktree.worktreePath, opened.data?.binding?.paneId);
+        const summary = [
+          `✓ ${epicId} ${epic.title}`,
+          `  worktree:${worktree.worktreePath} (${worktree.created ? "created" : "reused"})`,
+          `  branch:${worktree.branch}`,
+          `  pane:${paneId} state=open agent=${status.data.runtime?.agentStatus ?? "unknown"}`,
+          `  trust:${status.data.trust} — 请在可见 pane 中人工确认 Trust/提示；本命令不会启动 role。`,
+          ...(boundDelivery ? [
+            `  delivery:${boundDelivery.manifest.status} baseline=${boundDelivery.manifest.baselineHead}`,
+            `  identity:prd=${boundDelivery.prdSha256.slice(0, 8)} split=${boundDelivery.splitSha256.slice(0, 8)} tasks=${boundDelivery.closedTaskCount}/${boundDelivery.totalTaskCount}`,
+          ] : []),
+          ...readyLines(tasks),
+        ].join("\n");
+        results.push({
+          epicId, ok: true, summary, worktreePath: worktree.worktreePath, branch: worktree.branch,
+          paneState: status.data.state, agentStatus: status.data.runtime?.agentStatus, trust: status.data.trust,
+          readyTaskIds: tasks.map((task) => task.id),
+          ...(boundDelivery ? {
+            deliveryStatus: boundDelivery.manifest.status,
+            deliveryBaseline: boundDelivery.manifest.baselineHead,
+            deliveryPrdSha256: boundDelivery.prdSha256,
+            deliverySplitSha256: boundDelivery.splitSha256,
+            deliveryClosedTaskCount: boundDelivery.closedTaskCount,
+            deliveryTotalTaskCount: boundDelivery.totalTaskCount,
+          } : {}),
+        });
       };
-      if (deps.readDeliveryManifest(layout)) await deps.deliveryLease(runtimeRoot, deliveryBuild);
-      else await deliveryBuild();
+      // Every build, including manual/no-manifest builds, uses the same
+      // external lifecycle lease. The lease helper creates only the canonical
+      // external runtime root; it never creates a worktree or pane.
+      await deps.deliveryLease(runtimeRoot, deliveryBuild);
     } catch (error) {
       results.push({ epicId, ok: false, error: (error as Error).message, summary: `✗ ${epicId}: ${(error as Error).message}` });
     }

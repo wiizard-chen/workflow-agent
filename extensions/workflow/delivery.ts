@@ -526,8 +526,20 @@ function writeAtomic(file: string, contents: string): void {
   }
 }
 
+function ensureRuntimeRootPath(runtimeRoot: string): string {
+  const root = path.resolve(runtimeRoot);
+  const parent = path.dirname(root);
+  mkdirNoFollow(parent);
+  assertCanonicalDirectory(parent, "runtime parent");
+  if (fs.existsSync(root)) assertCanonicalDirectory(root, "runtime root");
+  else mkdirNoFollow(root);
+  assertCanonicalDirectory(root, "runtime root");
+  return root;
+}
+
 export async function withDeliveryLifecycleLease<T>(runtimeRoot: string, fn: () => Promise<T> | T): Promise<T> {
-  const lock = path.join(path.resolve(runtimeRoot), "delivery.lock");
+  const canonicalRoot = ensureRuntimeRootPath(runtimeRoot);
+  const lock = path.join(canonicalRoot, "delivery.lock");
   let fd: number | undefined;
   let acquired = false;
   try {
