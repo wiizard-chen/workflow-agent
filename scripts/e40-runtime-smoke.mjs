@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -33,6 +34,10 @@ function jsonFrom(output) {
   if (start < 0) throw new Error(`No JSON in output: ${output}`);
   const parsed = JSON.parse(output.slice(start));
   return Array.isArray(parsed) ? parsed[0] : parsed;
+}
+
+function sha256File(file) {
+  return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 }
 
 function paneText(paneId, repo, lines = "300") {
@@ -207,6 +212,7 @@ const commandsSent = [];
 const cleanup = { pane: false, worktree: false, branch: false, runtime: false, worktreeBase: false, root: false };
 const notifications = [];
 let mainBaseline;
+let finalReceipt;
 
 try {
   fs.mkdirSync(repo);
@@ -262,6 +268,7 @@ try {
     "- Each task MUST be independently acceptance-verifiable by its own behavioral tests; final verification MUST assert both task commits and the complete two-task result.",
     "",
   ].join("\n"));
+  const prdSha256 = sha256File(prdPath);
   saveState(workflow);
 
   const splitPath = reqPath(workflow, "results", "split.json");
@@ -304,6 +311,7 @@ try {
   taskIds = split.created.map((task) => task.id);
   assert.deepEqual(split.created.map((task) => task.depends_on), [[], ["01"]]);
   assert.deepEqual(new Set(bd.children(repo, epicId).filter((issue) => issue.issue_type === "task").map((issue) => issue.id)), new Set(taskIds));
+  const splitSha256 = sha256File(splitPath);
 
   const artifactCommit = commitArtifacts(workflow);
   assert.equal(artifactCommit.committed, true);
@@ -317,6 +325,7 @@ try {
   assert.deepEqual(prepared.manifest.assignment.assignedTaskIds, taskIds);
   assert.deepEqual(prepared.manifest.assignment.pendingTaskIds, []);
   layout = prepared.manifest;
+  const deliveryManifestSha256 = sha256File(layout.manifestPath);
   assert.equal(layout.branch, `epic/${epicId}`);
   assert.equal(run("git", ["rev-parse", "HEAD"], repo).stdout.trim(), mainBaseline, "prepare must not mutate main");
 
@@ -441,18 +450,32 @@ try {
   cleanup.pane = true;
 
   const herdrVersion = run("herdr", ["--version"], repo).stdout.trim();
-  console.log(JSON.stringify({
+  finalReceipt = {
     ok: true,
     versions: { pi: actualPiVersion, herdr: herdrVersion, piSubagentsCommit: PINNED_PI_SUBAGENTS_COMMIT, projectPanesApi: paneApi.PROJECT_PANES_API_VERSION },
-    epicId, taskIds, baseline: mainBaseline, branch, worktreePath, paneId,
-    approvedPrd: { path: prdPath, checked: true },
-    split: { productionMaterializer: true, taskCount: 2, dependency: `${taskIds[1]} blocks on ${taskIds[0]}` },
-    delivery: { prepare: "complete", baseline: mainBaseline, final: "2/2", mainUnchanged: true },
+    epicId, taskIds, baseline: mainBaseline, finalHead: second.integrated.commitSha, branch, worktreePath, paneId,
+    approvedPrd: { path: prdPath, sha256: prdSha256, checked: true },
+    split: { path: splitPath, sha256: splitSha256, productionMaterializer: true, taskCount: 2, dependency: `${taskIds[1]} blocks on ${taskIds[0]}` },
+    delivery: { path: layout.manifestPath, sha256: deliveryManifestSha256, prepare: "complete", baseline: mainBaseline, final: "2/2", mainUnchanged: true },
     trustPromptObserved: true, paneVerifyCommand: "npm test", commandsSent,
+    tasks: [
+      {
+        taskId: taskIds[0],
+        dev: { runId: first.active.runId, childRunId: first.integrated.childRunId, baseCommit: first.integrated.baseCommit, commitSha: first.integrated.commitSha, patchPath: first.integrated.patchPath },
+        review: { runId: reviewOne.runId, childRunId: reviewOne.childRunId, commitSha: reviewOne.commitSha, status: reviewOne.status, taskClosed: true },
+      },
+      {
+        taskId: taskIds[1],
+        dev: { runId: second.active.runId, childRunId: second.integrated.childRunId, baseCommit: second.integrated.baseCommit, commitSha: second.integrated.commitSha, patchPath: second.integrated.patchPath },
+        review: { runId: reviewTwo.runId, childRunId: reviewTwo.childRunId, commitSha: reviewTwo.commitSha, status: reviewTwo.status, taskClosed: true },
+      },
+    ],
+    status: { deliveryStatus: status[0].deliveryStatus, closedTaskCount: status[0].deliveryClosedTaskCount, totalTaskCount: status[0].deliveryTotalTaskCount, runStatus: status[0].runStatus },
     commits: [first.integrated.commitSha, second.integrated.commitSha],
     noAutomaticNext: true,
+    prohibitedCapabilities: ["workflowScript", "worktree:true", "fanout", "auto-next", "resume", "retry", "main merge", "push"],
     close: { idleRequired: true, paneRemoved: true, worktreePreserved: true },
-  }, null, 2));
+  };
 } catch (error) {
   if (paneId) console.error(`\n--- E40 pane output ---\n${paneText(paneId, repo, "1200")}\n--- end pane output ---`);
   throw error;
@@ -505,4 +528,9 @@ try {
     console.error(JSON.stringify({ cleanup }, null, 2));
     process.exitCode = 1;
   }
+}
+
+if (finalReceipt) {
+  finalReceipt.cleanup = cleanup;
+  console.log(JSON.stringify(finalReceipt, null, 2));
 }

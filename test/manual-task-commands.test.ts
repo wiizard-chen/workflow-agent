@@ -324,6 +324,8 @@ test("/wf review binds latest integration manifest, launches one reviewer and cl
     assert.equal(seen.length, 1);
     assert.equal(seen[0].agent, "pi-workflow.reviewer");
     assert.match(seen[0].task, /PI_WORKFLOW_V2_PANE_REVIEW_STRUCTURED_V1/);
+    assert.match(seen[0].task, /\.pi-subagents\/\*\* as controller-owned runtime metadata and the only permitted status\/untracked exception/);
+    assert.match(seen[0].task, /Do not call contact_supervisor, intercom, or any detach\/clarification path/);
     assert.match(seen[0].task, new RegExp(integrated.commitSha));
     const state = readPaneRunState(integrated.context);
     assert.equal(state?.kind, "review");
@@ -331,6 +333,12 @@ test("/wf review binds latest integration manifest, launches one reviewer and cl
     assert.equal(state?.commitSha, integrated.commitSha);
     assert.match(closes[0], new RegExp(integrated.commitSha));
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("structured reviewer system contract exempts only controller metadata and forbids detach", () => {
+  const source = fs.readFileSync(path.resolve(import.meta.dirname, "../.pi/agents/reviewer.md"), "utf8");
+  assert.match(source, /`\.pi-subagents\/\*\*` 是 controller-owned 运行元数据,允许作为唯一的 status\/untracked 例外/);
+  assert.match(source, /structured review 不得调用 `contact_supervisor`、intercom 或其他 detach\/澄清路径/);
 });
 
 test("/wf review fail records review-failed and reassigns dev without automatic delegation", async () => {

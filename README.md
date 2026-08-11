@@ -148,22 +148,34 @@ WF_AGENT_HOME=/path wfpi      # 自定义 workflow-agent 路径
 
 辅助命令:`/wf research [主题]`、`/wf analyze [--refresh]`、`/wf oracle`、`/wf status`、`/plan`、`/wf abort`。`researcher/scout/oracle` 只提供 advisory context，不修改 Beads、不替代 PRD writer，也不进入 close/finalize evidence。`/wf verify` 的命令不能为空；没有验证命令时 `/execute` 直接报错。
 
-### V2-Lite 可见 epic pane（E17 + E31）
+### V2-Lite 本地 PRD → reviewed epic branch（E17 + E31 + E40）
 
-这组命令是手动、可观察的 pane/task 生命周期，不替代上面的 V1 `/execute`。`build` 只开 pane；只有人类显式输入 `next`/`review` 才会各启动一个 foreground role：
+这组命令把已批准 PRD、production task split、delivery prepare 和可见 pane 的逐 task 执行串成手动、可观察的本地流程。它不替代 V1 `/execute`；`/execute --dry-run` 在这里仅负责生成/复用 production task 图，`prepare` 固化交付身份，`build` 只开 pane。只有人类显式输入 `next`/`review` 才会各启动一个 foreground role：
 
 ```text
-/wf build <epicId...>    # 验证版本/API + Beads epic，创建/复用 external worktree，打开/聚焦 Herdr pane，显示 ready task；不启动 role
-/wf verify <safe cmd>    # 在 owned epic pane root 保存该 epic 的安全 test/lint/build 命令；例如 npm test
-/wf next <taskId>        # 仅在 owned pane root：校验 ready dev task、单 run CAS、前台 no-commit dev、patch capture/revert/apply/commit
-/wf review <taskId>      # 仅对 reviewer-ready task：绑定 integration manifest/commit，前台只读 review；pass 才 close task
-/wf status [epicId...]   # 显示 worktree、pane、Trust、ready task、latest run 与 terminal receipt
-/wf close <epicId...>    # 必须显式 epic；active/partial/integration-failed run 或非 idle owning pane 都拒绝；保留 worktree/branch
+/execute --dry-run         # 对 approved PRD 生成/复用 production spec + Beads task/dependency/split manifest；不派 dev
+/wf prepare <epicId>       # 必须从 canonical main repo：绑定 PRD/split/task/baseline，生成 external delivery manifest 并分配全部 task
+/wf build <epicId...>      # 验证 delivery/version/API，创建/复用 epic worktree，打开/聚焦 Herdr pane，显示 ready task；不启动 role
+/wf verify <safe cmd>      # 在 owned epic pane root 保存安全 test/lint/build 命令；例如 npm test
+/wf next <taskId>          # 仅在 owned pane root：显式选择一个 ready dev task，前台 no-commit dev 后安全 patch commit
+/wf review <taskId>        # 仅对 reviewer-ready task：绑定 integration manifest/commit，前台只读 review；pass 才 close task
+/wf status [epicId...]     # 显示 delivery 进度、worktree/branch、pane/Trust、ready task、latest run 与 terminal receipt
+/wf close <epicId...>      # 必须显式 epic；仅在 owning pane idle 且无 blocking run 时关闭；保留 reviewed worktree/branch
 ```
 
-默认 worktree 位于主仓库同级的 `.wf/<repo>/<epicId>`，branch 固定为 `epic/<epicId>`；测试可用 `WF_EPIC_WORKTREE_ROOT` 覆盖根目录。`/wf build` 只打开一个空白、可见、可人工介入的 Pi pane并提示人类确认 Trust。Trust 后先在该 pane 配置 `/wf verify <cmd>`，再逐个显式选择 task。`/wf next` 通过 `pi-subagents/delegation` public structured events 启动一个 fresh dev；SPIKE-4 未通过期间不使用 `workflowScript`、fanout 或 managed task worktree。dev 不 stage/commit/reset/clean；成功响应由 workflow 使用独立临时 index 捕获 tracked/untracked/binary plain patch，随后按 `git apply --check` → `git apply --index` → `git diff --cached --check` → `wf task <taskId> (run=<runId>)` commit 集成。失败/中断在 capture 前保留 dev 现场并标记 `partial-cleanup`；capture 已成功后的 apply/check/commit 失败保留 patch/capture manifest 与当时的真实 index/worktree 现场并标记 `integration-failed`。两类失败都不会自动 reset/clean、next、resume 或 retry。
+推荐的 E40 人工顺序：
 
-当前版本门固定为 Pi `0.84.1`、Herdr `0.8.0` 与 exact fork commit `70a141cb32279659c2ea2682f6f0063b085cfa2d`；任一漂移都会 fail closed，需先重跑 SPIKE-3。`/wf close` 除 E17 ownership/idle 二次检查外，还会先检查外置 run registry。可运行 `npm run smoke:e17-runtime` 重放 pane lifecycle，或 `npm run smoke:e31-runtime` 重放 disposable Trust → verify → explicit dev → safe patch commit → explicit review → task close → pane close；永久结果见 `docs/v2/E17_PROJECT_PANES_RECEIPT.md` 与 `docs/v2/E31_MANUAL_TASK_EXECUTION_RECEIPT.md`。
+1. 在主 session 讨论并批准 PRD，配置 `/wf verify <cmd>`。
+2. 运行 `/execute --dry-run`，检查已真实创建的 task/spec/dependency 图；此步不派 dev、不改业务代码。
+3. 回到目标仓库的 canonical main root，运行 `/wf prepare <epicId>`；PRD、split、Beads children、baseline 或 assignment 任一漂移都会 fail closed。
+4. 运行 `/wf build <epicId>`，在可见 Herdr pane 人工确认 Trust，并在 pane 内再次保存 `/wf verify <cmd>`。
+5. 对当前唯一 ready task 输入 `/wf next <taskId>`；看到 task/run-bound integration commit 后，再显式输入 `/wf review <taskId>`。
+6. 只有 review pass 并关闭当前 task 后，依赖解除的下一 task 才会 ready；workflow 不会 auto-next、auto-resume、auto-retry 或 fanout。
+7. 用 `/wf status <epicId>` 确认 delivery 全部 closed、branch HEAD 和 terminal receipt，再在 pane idle 时运行 `/wf close <epicId>`。close 只移除 pane binding，保留本地 reviewed epic branch/worktree；main 不会自动 merge/push。
+
+默认 worktree 位于主仓库同级的 `.wf/<repo>/<epicId>`，branch 固定为 `epic/<epicId>`；测试可用 `WF_EPIC_WORKTREE_ROOT` 覆盖根目录。`/wf next` 通过 `pi-subagents/delegation` public structured events 启动一个 fresh dev；SPIKE-4 是 E40 之后的可选实验且当前仍未通过/未授权，因此不使用 `workflowScript`、fanout 或 managed task worktree。dev 不 stage/commit/reset/clean；成功响应由 workflow 使用独立临时 index 捕获 tracked/untracked/deletion/binary plain patch，随后按 `git apply --check` → `git apply --index` → `git diff --cached --check` → `wf task <taskId> (run=<runId>)` commit 集成。失败/中断在 capture 前保留 dev 现场并标记 `partial-cleanup`；capture 已成功后的 apply/check/commit 失败保留 patch/capture manifest 与当时的真实 index/worktree 现场并标记 `integration-failed`。两类失败都不会自动 reset/clean、next、resume 或 retry。
+
+当前版本门固定为 Pi `0.84.1`、Herdr `0.8.0` 与 exact fork commit `70a141cb32279659c2ea2682f6f0063b085cfa2d`；任一漂移都会 fail closed，需先重跑 SPIKE-3。可运行 `npm run smoke:e17-runtime` 重放 pane lifecycle，`npm run smoke:e31-runtime` 重放单 task Trust → dev/integration → review → close，或 `npm run smoke:e40-runtime` 重放 checked PRD → production split → prepare → 两个依赖 task 的显式 dev/review → reviewed branch → idle close。永久结果见 `docs/v2/E17_PROJECT_PANES_RECEIPT.md`、`docs/v2/E31_MANUAL_TASK_EXECUTION_RECEIPT.md` 与 `docs/v2/E40_LOCAL_PRD_E2E_RECEIPT.md`。
 
 ## 经理 prompt(可编辑)
 

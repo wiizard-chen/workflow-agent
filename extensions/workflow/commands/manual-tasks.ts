@@ -435,6 +435,8 @@ function buildReviewPrompt(input: { taskId: string; specPath: string; manifestPa
     `commitSha: ${input.manifest.commitSha}`,
     `patchPath: ${input.manifest.patchPath}`,
     "Before judging, verify cwd, manifest bindings, git HEAD=commitSha, and inspect exactly baseline..commitSha plus untracked/status evidence. Remain read-only.",
+    "Treat .pi-subagents/** as controller-owned runtime metadata and the only permitted status/untracked exception; exclude it from cleanliness checks and do not fail or request clarification solely because it exists. Any other staged, unstaged, or untracked residual fails review.",
+    "Do not call contact_supervisor, intercom, or any detach/clarification path. If evidence is insufficient or you cannot decide, return a fail JSON bound to this envelope.",
     "Return exactly: taskId, baseline, commitSha, verdict(pass|fail), issues, summary. Bind the values exactly to this envelope.",
   ].join("\n");
 }

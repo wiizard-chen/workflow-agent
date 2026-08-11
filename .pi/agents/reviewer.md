@@ -24,6 +24,8 @@ acceptance: {level: none, reason: raw JSON artifact contract}
 
 - 先验证 task 指令给出的 `expectedCwd`、`integrationManifest`、`baseline`、`commitSha`、`patchPath` 相互绑定;`pwd -P`/Git top-level 必须等于 expectedCwd,HEAD 必须等于 commitSha。
 - 只读 `specPath`、integration manifest、patch 与 `baseline..commitSha`;同时检查 worktree/index 没有未说明的残留。
+- `.pi-subagents/**` 是 controller-owned 运行元数据,允许作为唯一的 status/untracked 例外;检查 Git 残留时必须排除该路径,不得仅因它存在而 fail 或请求澄清。任何其他 staged/unstaged/untracked 残留仍然 fail。
+- structured review 不得调用 `contact_supervisor`、intercom 或其他 detach/澄清路径;若证据不足或无法判断,直接返回绑定执行信封的 `verdict: "fail"` JSON。
 - 不写 output 文件;最终响应直接返回一个 JSON object,包含且仅包含:`taskId`, `baseline`, `commitSha`, `verdict`, `issues`, `summary`。
 - `taskId`/`baseline`/`commitSha` 必须逐字复制执行信封。`issues` 每项必须是 `{severity,file,line,desc}`,其中 line 是 integer 或 null。
 - 仍然只读,不得调用任何会写文件、index、HEAD、refs、Beads 或 workflow runtime 的命令。
