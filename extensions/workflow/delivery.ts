@@ -1,11 +1,11 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { listAllStates, sha256File } from "./runtime.ts";
 import { gitHead, reqPath, type WorkflowState } from "../lib.ts";
 import * as bd from "../bd.ts";
-import type { BdIssue } from "../bd.ts";
+import type { BdIssue, DependencyEdge } from "../bd.ts";
 import { resolveEpicWorktreeLayout, type EpicWorktreeLayout, type EpicWorktreeOptions } from "./epic-worktrees.ts";
 
 export const DELIVERY_MANIFEST_SCHEMA_VERSION = 1 as const;
@@ -58,6 +58,7 @@ export interface PrepareDeliveryResult {
 export interface DeliveryPrepareDeps {
   states: (repo: string) => WorkflowState[];
   children: typeof bd.children;
+  dependencyEdges: typeof bd.dependencyEdges;
   assign: typeof bd.assign;
   head: (repo: string) => string | undefined;
   readFile: (file: string) => string;
@@ -69,6 +70,7 @@ export interface DeliveryPrepareDeps {
 const defaultDeps: DeliveryPrepareDeps = {
   states: (repo) => listAllStates(repo),
   children: (repo, epicId) => bd.children(repo, epicId),
+  dependencyEdges: (repo, issueIds) => bd.dependencyEdges(repo, issueIds),
   assign: (repo, id, agent) => bd.assign(repo, id, agent),
   head: (repo) => gitHead(repo),
   readFile: (file) => fs.readFileSync(file, "utf8"),
@@ -159,7 +161,45 @@ export function deliveryManifestPath(repository: string, epicId: string, options
   return path.join(layout.worktreeBase, ".pi-workflow-runtime", epicId, "delivery.json");
 }
 
-export function readDeliveryManifest(file: string): DeliveryManifest | undefined {
+export interface DeliveryManifestSnapshot {
+  manifest: DeliveryManifest;
+  sha256: string;
+  text: string;
+}
+
+interface CanonicalFileSnapshot {
+  bytes: Buffer;
+  text: string;
+  sha256: string;
+}
+
+function readCanonicalFileSnapshot(file: string, label: string): CanonicalFileSnapshot {
+  const resolved = path.resolve(file);
+  let before: fs.Stats;
+  try { before = fs.lstatSync(resolved); }
+  catch (error) { throw new DeliveryPrepareError("MISSING_INPUT", `${label} 不存在:${resolved}`); }
+  if (before.isSymbolicLink() || !before.isFile() || fs.realpathSync(resolved) !== resolved) {
+    throw new DeliveryPrepareError("SYMLINK_INPUT", `${label} 不是 canonical regular file:${resolved}`);
+  }
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(resolved, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) {
+      throw new DeliveryPrepareError("IDENTITY_DRIFT", `${label} 在 open 前发生 inode drift:${resolved}`);
+    }
+    const bytes = fs.readFileSync(fd);
+    const after = fs.lstatSync(resolved);
+    if (after.isSymbolicLink() || !after.isFile() || after.dev !== opened.dev || after.ino !== opened.ino || fs.realpathSync(resolved) !== resolved) {
+      throw new DeliveryPrepareError("IDENTITY_DRIFT", `${label} 在 read 期间发生 inode drift:${resolved}`);
+    }
+    return { bytes, text: bytes.toString("utf8"), sha256: createHash("sha256").update(bytes).digest("hex") };
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+export function readDeliveryManifestSnapshot(file: string): DeliveryManifestSnapshot | undefined {
   let stat: fs.Stats;
   try { stat = fs.lstatSync(file); }
   catch (error) {
@@ -170,12 +210,17 @@ export function readDeliveryManifest(file: string): DeliveryManifest | undefined
     throw new DeliveryPrepareError("SYMLINK_RUNTIME", `delivery manifest 不是 canonical regular file:${file}`);
   }
   try {
-    const value: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
-    return validateDeliveryManifest(value, file);
+    const snapshot = readCanonicalFileSnapshot(file, "delivery manifest");
+    const value: unknown = JSON.parse(snapshot.text);
+    return { manifest: validateDeliveryManifest(value, file), sha256: snapshot.sha256, text: snapshot.text };
   } catch (error) {
     if (error instanceof DeliveryPrepareError) throw error;
     throw new DeliveryPrepareError("INVALID_MANIFEST", `delivery manifest 无法解析:${(error as Error).message}`);
   }
+}
+
+export function readDeliveryManifest(file: string): DeliveryManifest | undefined {
+  return readDeliveryManifestSnapshot(file)?.manifest;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -325,8 +370,8 @@ export function readDeliveryBinding(file: string): DeliveryBindingReceipt | unde
   catch (error) { if (error instanceof DeliveryPrepareError) throw error; throw new DeliveryPrepareError("INVALID_BINDING", `delivery binding receipt 无法解析:${(error as Error).message}`); }
 }
 
-export function createDeliveryBinding(manifest: DeliveryManifest, now = new Date().toISOString()): DeliveryBindingReceipt {
-  const manifestSha256 = sha256File(manifest.manifestPath);
+export function createDeliveryBinding(manifest: DeliveryManifest, now = new Date().toISOString(), expectedManifestSha256?: string): DeliveryBindingReceipt {
+  const manifestSha256 = expectedManifestSha256 ?? sha256File(manifest.manifestPath);
   if (!manifestSha256) throw new DeliveryPrepareError("INVALID_MANIFEST", "无法计算 delivery manifest hash");
   return { schemaVersion: DELIVERY_BINDING_SCHEMA_VERSION, manifestSha256, repositoryRoot: path.resolve(manifest.repositoryRoot), epicId: manifest.epicId, branch: manifest.branch, worktreePath: path.resolve(manifest.worktreePath), baselineHead: manifest.baselineHead, createdAt: now };
 }
@@ -357,9 +402,9 @@ export function persistDeliveryBinding(file: string, receipt: DeliveryBindingRec
   }
 }
 
-export function validateDeliveryReceipt(args: { receipt: DeliveryBindingReceipt; manifest: DeliveryManifest; layout: EpicWorktreeLayout; repositoryRoot: string }): void {
+export function validateDeliveryReceipt(args: { receipt: DeliveryBindingReceipt; manifest: DeliveryManifest; layout: EpicWorktreeLayout; repositoryRoot: string; manifestSha256?: string }): void {
   const { receipt, manifest, layout } = args;
-  const hash = sha256File(manifest.manifestPath);
+  const hash = args.manifestSha256 ?? sha256File(manifest.manifestPath);
   const repositoryRoot = fs.realpathSync(args.repositoryRoot);
   if (!hash || receipt.manifestSha256 !== hash || receipt.schemaVersion !== DELIVERY_BINDING_SCHEMA_VERSION || receipt.repositoryRoot !== repositoryRoot || receipt.repositoryRoot !== manifest.repositoryRoot || receipt.repositoryRoot !== layout.repositoryRoot || receipt.epicId !== manifest.epicId || receipt.epicId !== layout.epicId || receipt.branch !== manifest.branch || receipt.branch !== layout.branch || path.resolve(receipt.worktreePath) !== path.resolve(manifest.worktreePath) || path.resolve(receipt.worktreePath) !== path.resolve(layout.worktreePath) || receipt.baselineHead !== manifest.baselineHead) throw new DeliveryPrepareError("IDENTITY_DRIFT", "delivery binding identity drift");
 }
@@ -369,6 +414,26 @@ function isGitAncestor(repositoryRoot: string, base: string, descendant: string)
     encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
   });
   return result.status === 0;
+}
+
+function expectedDependencyEdgeKeys(tasks: DeliveryTask[]): string[] {
+  const byLogicalId = new Map(tasks.map((task) => [task.logicalId, task.id]));
+  return tasks.flatMap((task) => task.depends_on.map((logicalId) => `${task.id}\u0000${byLogicalId.get(logicalId)}`)).sort();
+}
+
+export function validateTaskDependencyGraph(tasks: DeliveryTask[], edges: DependencyEdge[]): void {
+  const taskIds = new Set(tasks.map((task) => task.id));
+  const actual = edges.map((edge) => {
+    if (edge.type !== "blocks" || !taskIds.has(edge.issue_id) || !taskIds.has(edge.depends_on_id)) {
+      throw new DeliveryPrepareError("TASK_GRAPH_DRIFT", `Beads dependency 超出 delivery task graph:${edge.issue_id}->${edge.depends_on_id}/${edge.type}`);
+    }
+    return `${edge.issue_id}\u0000${edge.depends_on_id}`;
+  }).sort();
+  const expected = expectedDependencyEdgeKeys(tasks);
+  if (new Set(actual).size !== actual.length || JSON.stringify(actual) !== JSON.stringify(expected)) {
+    const render = (values: string[]) => values.map((value) => value.replace("\u0000", "->")).join(",") || "(none)";
+    throw new DeliveryPrepareError("TASK_GRAPH_DRIFT", `Beads dependency graph drift:expected=${render(expected)},actual=${render(actual)}`);
+  }
 }
 
 /**
@@ -381,9 +446,11 @@ export function validateDeliveryBinding(args: {
   layout: EpicWorktreeLayout;
   repositoryRoot: string;
   children: BdIssue[];
+  dependencyEdges: DependencyEdge[];
   head: string | undefined;
   worktreeHead?: string;
   receipt?: DeliveryBindingReceipt;
+  manifestSha256?: string;
 }): DeliveryBindingInspection {
   const { manifest, layout } = args;
   if (manifest.status !== "complete") {
@@ -411,22 +478,24 @@ export function validateDeliveryBinding(args: {
   if (runtimeRelative === "" || (!runtimeRelative.startsWith("..") && !path.isAbsolute(runtimeRelative))) {
     throw new DeliveryPrepareError("IDENTITY_DRIFT", "delivery runtime 不得位于 canonical main repo 内");
   }
-  const prdPath = canonicalExisting(manifest.prdPath, "canonical PRD");
-  const splitPath = canonicalExisting(manifest.splitManifestPath, "split manifest");
-  if (prdPath !== path.resolve(manifest.prdPath) || splitPath !== path.resolve(manifest.splitManifestPath)) {
+  const prdPath = path.resolve(manifest.prdPath);
+  const splitPath = path.resolve(manifest.splitManifestPath);
+  const prdSnapshot = readCanonicalFileSnapshot(prdPath, "canonical PRD");
+  const splitSnapshot = readCanonicalFileSnapshot(splitPath, "split manifest");
+  if (fs.realpathSync(prdPath) !== prdPath || fs.realpathSync(splitPath) !== splitPath) {
     throw new DeliveryPrepareError("IDENTITY_DRIFT", "manifest PRD/split path 不是 canonical path");
   }
-  const prdSha256 = sha256File(prdPath);
-  if (!prdSha256 || prdSha256 !== manifest.prdSha256) {
-    throw new DeliveryPrepareError("IDENTITY_DRIFT", `PRD hash drift:expected=${manifest.prdSha256},actual=${prdSha256 ?? "missing"}`);
+  const prdSha256 = prdSnapshot.sha256;
+  if (prdSha256 !== manifest.prdSha256) {
+    throw new DeliveryPrepareError("IDENTITY_DRIFT", `PRD hash drift:expected=${manifest.prdSha256},actual=${prdSha256}`);
   }
   let splitValue: unknown;
-  try { splitValue = JSON.parse(fs.readFileSync(splitPath, "utf8")); }
+  try { splitValue = JSON.parse(splitSnapshot.text); }
   catch (error) { throw new DeliveryPrepareError("INVALID_SPLIT", `split manifest JSON 无效:${(error as Error).message}`); }
   const split = validateSplit(splitValue, splitPath, prdPath, prdSha256, {
     ...defaultDeps,
-    readFile: (file) => fs.readFileSync(file, "utf8"),
-    sha256: (file) => sha256File(file),
+    readFile: (file) => file === splitPath ? splitSnapshot.text : fs.readFileSync(file, "utf8"),
+    sha256: (file) => file === splitPath ? splitSnapshot.sha256 : sha256File(file),
   });
   if (split.hash !== manifest.splitSha256 || JSON.stringify(split.tasks) !== JSON.stringify(manifest.tasks)) {
     throw new DeliveryPrepareError("IDENTITY_DRIFT", `split identity drift:expected=${manifest.splitSha256},actual=${split.hash ?? "missing"}`);
@@ -436,10 +505,11 @@ export function validateDeliveryBinding(args: {
   if (actualIds.length !== expectedIds.length || new Set(actualIds).size !== actualIds.length || !expectedIds.every((id) => actualIds.includes(id))) {
     throw new DeliveryPrepareError("TASK_GRAPH_DRIFT", `Beads task set drift:expected=${expectedIds.join(",")},actual=${actualIds.join(",")}`);
   }
+  validateTaskDependencyGraph(manifest.tasks, args.dependencyEdges);
   if (!args.head || args.head !== manifest.baselineHead) {
     throw new DeliveryPrepareError("BASELINE_DRIFT", `canonical main baseline drift:expected=${manifest.baselineHead},actual=${args.head ?? "missing"}`);
   }
-  if (args.receipt) validateDeliveryReceipt({ receipt: args.receipt, manifest, layout, repositoryRoot: args.repositoryRoot });
+  if (args.receipt) validateDeliveryReceipt({ receipt: args.receipt, manifest, layout, repositoryRoot: args.repositoryRoot, manifestSha256: args.manifestSha256 });
   if (args.worktreeHead !== undefined && (!isGitAncestor(repositoryRoot, manifest.baselineHead, args.worktreeHead))) {
     throw new DeliveryPrepareError("BASELINE_DRIFT", `epic worktree HEAD must descend from baseline:expected=${manifest.baselineHead},actual=${args.worktreeHead}`);
   }
@@ -648,6 +718,7 @@ export function prepareDelivery(args: {
       if (new Set(actualIds).size !== actualIds.length || actualIds.length !== expectedIds.length || !expectedIds.every((id) => actualIds.includes(id))) {
         throw new DeliveryPrepareError("TASK_GRAPH_DRIFT", `Beads task set 与 split manifest 不一致: expected=${expectedIds.join(",")}, actual=${actualIds.join(",")}`);
       }
+      validateTaskDependencyGraph(expected.tasks, deps.dependencyEdges(repositoryRoot, expectedIds));
       const invalid = taskIssues.filter((task) => task.status !== "open" || (!!task.assignee?.trim() && task.assignee.trim() !== DELIVERY_ASSIGNEE));
       if (invalid.length) throw new DeliveryPrepareError("TASK_STATE_INVALID", `task 必须全部 open 且 unassigned 或 ${DELIVERY_ASSIGNEE}:${invalid.map((task) => `${task.id}=${task.status}/${task.assignee ?? ""}`).join(",")}`);
       return taskIssues;

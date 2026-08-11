@@ -1,6 +1,6 @@
 # E40 Local PRD-to-Reviewed-Branch Receipt
 
-Status: **CANDIDATE — independent final review pending**
+Status: **CANDIDATE — final review rerun pending after hardening fixes**
 Epic: `workflow-agent-c2b.34`
 Branch: `wf/e40-local-prd-e2e`
 E40 implementation baseline: `44efbcdbfd0bb313ed93eba7fa608348850b0689`
@@ -41,12 +41,12 @@ approved PRD
 The production path is deliberately manual:
 
 1. `materializeProductionSplit` owns task/spec/dependency/split-manifest creation. The E40 smoke creates only its disposable epic directly and cannot create Beads tasks itself.
-2. `/wf prepare` runs only from the canonical main repository root. It binds canonical PRD and split hashes, exact Beads children, baseline HEAD, external runtime/worktree/branch identity, and the complete assignment partition.
-3. `/wf build` accepts a complete delivery manifest, binds a fresh exact-baseline epic branch/worktree on first use, and revalidates manifest/branch/ref/worktree identity under the shared delivery lifecycle lock before opening the pane.
+2. `/wf prepare` runs only from the canonical main repository root. It binds canonical PRD and split hashes, exact Beads children **and blocking dependency edges**, baseline HEAD, external runtime/worktree/branch identity, and the complete assignment partition.
+3. `/wf build` accepts a complete delivery manifest, binds a fresh exact-baseline epic branch/worktree on first use, and revalidates same-read manifest bytes/hash, PRD/split identity, exact Beads task/dependency graph, canonical main HEAD, branch ref, and worktree HEAD under the shared delivery lifecycle lock immediately before pane open and again after open before reporting ready. Post-open drift triggers a public `requireIdle:true` pane rollback.
 4. `build` opens/reuses one visible project-owned Herdr pane and displays ready tasks. It never launches a role.
 5. Each `next` and `review` command is typed by the human. There is no automatic next, resume, retry, fanout, managed task worktree, main merge, or push.
 6. Dev runs use the E31 V2 pane-root no-commit contract. Workflow captures a complete patch with an isolated temporary index and creates `wf task <taskId> (run=<runId>)` only after the staged apply/check gates pass.
-7. Review is read-only and bound to the integration manifest, patch, baseline, commit, and clean worktree/index evidence. `.pi-subagents/**` is explicitly the sole controller-owned status exception; every other staged, unstaged, or untracked residual fails review. Structured reviewers must return a bound fail JSON rather than detach for clarification. Only pass closes the task and releases its dependent.
+7. Review is read-only and bound to the integration manifest, patch, baseline, commit, and clean worktree/index evidence. Only **untracked** `.pi-subagents/**` controller metadata is exempt; tracked/staged changes under that path and every other staged, unstaged, or untracked residual fail review. Structured reviewers must return a bound fail JSON rather than detach for clarification. Only pass closes the task and releases its dependent.
 8. `/wf status` reports delivery completion and the latest terminal role receipt. `/wf close` requires verified ownership, an idle Herdr agent, and no blocking run; it removes the pane binding while preserving the reviewed branch/worktree.
 
 ## Approved fixture identity
@@ -74,53 +74,59 @@ cd /Users/wiizardchen/ghq/github.com/wiizard-chen/workflow-agent-e17-visible-pan
 env -u PI_SUBAGENT_EXTRA_AGENT_DIRS -u PI_SUBAGENT_PARENT_SESSION npm run smoke:e40-runtime
 ```
 
-The complete disposable run used epic `repo-9uz` and pane `w2:p15`:
+The hardened final-candidate disposable run completed in 303 seconds with epic `repo-d01` and pane `w2:p1D`:
 
-- delivery baseline/main HEAD: `a946dab1fbc1b121045cec67c30ced9c428b6822`
-- delivery branch: `epic/repo-9uz`
-- task IDs: `repo-9uz.1`, `repo-9uz.2`
-- final reviewed branch HEAD: `88ff992096443e2d95999224bbf46290b44c936d`
+- approved PRD SHA-256: `3ca572da9a101225c50a3ea681679b83a799ad0c88fecaca5ff103514cb829b5`
+- production split SHA-256: `30df3e5bd71dd7962dc4d62d238203a14063bbcd4cfea37ef1a8a510d9e5f2d8`
+- delivery manifest SHA-256: `ddba3fd5c6da3412aa59ef95e08abe4e3025ef689271b37088374cdd9bb44729`
+- delivery baseline/main HEAD: `ac938b3e78f02aeac3ff2d0b0ac25d7e34872e44`
+- delivery branch: `epic/repo-d01`
+- task IDs: `repo-d01.1`, `repo-d01.2`
+- final reviewed branch HEAD: `735ac104e56843beeb7cb68756c2812c23c7984c`
 - main HEAD after both task commits: unchanged at the delivery baseline
 - delivery status: `complete`, `2/2` tasks closed
 - Trust prompt: observed and explicitly accepted
 - pane verify command: `npm test`
 - pane close: `requireIdle:true`, binding removed, worktree preserved until explicit fixture cleanup
+- cleanup fields: pane/worktree/branch/runtime/worktreeBase/root all `true`
 
 Explicit commands sent, in order:
 
 ```text
 /wf verify npm test
-/wf next repo-9uz.1
-/wf review repo-9uz.1
-/wf next repo-9uz.2
-/wf review repo-9uz.2
+/wf next repo-d01.1
+/wf review repo-d01.1
+/wf next repo-d01.2
+/wf review repo-d01.2
 ```
 
 No sixth role/task command was sent. A 5.5-second quiet window after the first review proved that task 02 stayed open/ready without starting until its explicit `next`.
 
 ### Task 01 identity
 
-- task: `repo-9uz.1`
-- dev run: `4c0c322a-a1b3-4cb0-b210-195c8ea97dbe`
-- dev child: `3cb8afdb`
-- baseline: `a946dab1fbc1b121045cec67c30ced9c428b6822`
-- integration commit: `f1eaf3fbf1dbbb5764381518d480f3f5aea28987`
-- commit subject: `wf task repo-9uz.1 (run=4c0c322a-a1b3-4cb0-b210-195c8ea97dbe)`
-- review child: `a9c0210e`
-- review result: pass, commit-bound, task closed
+- task: `repo-d01.1`
+- dev run: `7c7805ef-3ae5-47d6-812a-f8c677df6e61`
+- dev child: `9c15868b`
+- baseline: `ac938b3e78f02aeac3ff2d0b0ac25d7e34872e44`
+- integration commit: `c0e3c4bbdfe3917c591f9b6dcb9c8378e2140bad`
+- commit subject: `wf task repo-d01.1 (run=7c7805ef-3ae5-47d6-812a-f8c677df6e61)`
+- review run: `586d0bf1-d03c-4ade-a3cb-3237b32d6f6a`
+- review child: `a69c82df`
+- review result: `completed`, commit-bound, task closed
 
 ### Task 02 identity
 
-- task: `repo-9uz.2`
-- dev run: `e4ec731d-45ca-4862-b8bf-cf291c7eb0e4`
-- dev child: `796f53dd`
-- baseline: `f1eaf3fbf1dbbb5764381518d480f3f5aea28987`
-- integration commit: `88ff992096443e2d95999224bbf46290b44c936d`
-- commit subject: `wf task repo-9uz.2 (run=e4ec731d-45ca-4862-b8bf-cf291c7eb0e4)`
-- review child: `c95526da`
-- review result: pass, commit-bound, task closed
+- task: `repo-d01.2`
+- dev run: `dd46c7b8-bb32-41d8-845d-ff2161608dba`
+- dev child: `af7cd0d8`
+- baseline: `c0e3c4bbdfe3917c591f9b6dcb9c8378e2140bad`
+- integration commit: `735ac104e56843beeb7cb68756c2812c23c7984c`
+- commit subject: `wf task repo-d01.2 (run=dd46c7b8-bb32-41d8-845d-ff2161608dba)`
+- review run: `9662dd88-f38d-4ef1-8c65-1ae248f617fd`
+- review child: `2be7c90d`
+- review result: `completed`, commit-bound, task closed
 
-The disposable Git repository was removed after the smoke. The identities above are evidence only; the persisted conclusion is the exact script, hashes, commits, and this receipt.
+The successful JSON receipt includes the exact runtime tuple, all hashes, per-task dev/review run and child identities, final status, prohibited capabilities, close result, and six cleanup assertions. The disposable Git repository was removed after the smoke; the persisted evidence is the checked script, this receipt, and `/tmp/e40-smoke-task5-hardened-live.log` for the final validation session.
 
 ## Behavioral and failure evidence
 
@@ -140,11 +146,11 @@ It then copies only `package.json`, `src`, and `test` into no-follow temporary p
 
 Every mutated math module preserves all other required exports and semantics, so failure is attributable to the targeted mutation. Nested symlinks are rejected recursively. Probe cleanup is in `finally` and has focused tests for both symlink rejection and an arbitrary callback exception.
 
-The AST gate rejects direct/default Beads task creation, `create`/`new` aliases, declaration and assignment destructuring, indirect/parenthesized calls, dynamic run/Git/Beads inputs, Git alias configuration, child-process alternatives, raw subprocess calls, private pane APIs, `workflowScript`, `worktree:true`, fanout, computed/spread/compound options, `pane run`, non-exact pane text/key injection, resume/retry/auto-next commands, and unchecked Pi version execution. The source policy additionally requires exactly one immutable `sendPaneCommand` implementation and exactly four allowlisted command call sites.
+The AST gate rejects direct/default Beads task creation, `create`/`new` aliases, declaration and assignment destructuring, indirect/parenthesized/**comma-sequence** calls, dynamic run/Git/Beads inputs, Git alias configuration, child-process alternatives, raw subprocess calls, private pane APIs, `workflowScript`, `worktree:true`, fanout, computed/spread/compound options, `pane run`, non-exact pane text/key injection, resume/retry/auto-next commands, and unchecked Pi version execution. The source policy additionally requires exactly one immutable `sendPaneCommand` implementation and exactly four allowlisted command call sites.
 
 Provider overload was exercised during reruns. A matching `partial-cleanup`, `review-failed`, or `integration-failed` state raises `TerminalRunError` immediately with task/run/child/status/error correlation instead of being swallowed until the 15-minute polling deadline. Ordinary transient read errors remain retryable. Every failed rerun removed its pane, worktree, branch, external runtime root, probe directories, and disposable repository.
 
-One pre-fix run (`repo-tun`, reviewer child `3c511b03`) exposed a real contract ambiguity: the reviewer saw controller-created `.pi-subagents/` metadata, requested supervisor clarification, and the public foreground delegation correctly surfaced a detached/failed terminal response. The production structured-review contract now declares `.pi-subagents/**` as the only controller-owned cleanliness exception, keeps all other Git residuals fail-closed, forbids `contact_supervisor`/intercom detach, and requires an envelope-bound fail JSON when evidence is insufficient. Focused delegation tests and the full deterministic suite cover this rule. The next E40 final-head attempt (`repo-u8x`) reached task-01 integration and then failed only with the provider's exact overload response, not detach.
+One pre-fix run (`repo-tun`, reviewer child `3c511b03`) exposed a real contract ambiguity: the reviewer saw controller-created `.pi-subagents/` metadata, requested supervisor clarification, and the public foreground delegation correctly surfaced a detached/failed terminal response. The production structured-review contract now permits only **untracked** `.pi-subagents/**` metadata, detects tracked/staged mutations under that path, keeps every other Git residual fail-closed, forbids `contact_supervisor`/intercom detach, and requires an envelope-bound fail JSON when evidence is insufficient. Focused delegation tests and the full deterministic suite cover this rule. The next E40 candidate attempt (`repo-u8x`) reached task-01 integration and then failed only with the provider's exact overload response, not detach.
 
 ## Fresh E17 and E31 regression samples
 
@@ -194,14 +200,16 @@ node scripts/test-v2-package-compat.mjs --mode local-source --candidate "$PWD"
 bash -n scripts/wfpi scripts/setup.sh
 ```
 
-The deterministic commands in this profile passed on the final Task 5 candidate tree. Package compatibility reported exactly one usable `subagent`, the exact Git source, one `pi-workflow` command registration, unchanged user configuration, and verified temporary cleanup.
+The deterministic commands in this profile passed on the hardened Task 5 candidate tree. Final-tree package compatibility passed with an isolated parent `HOME`, reporting exactly one usable `subagent`, the exact Git source, one `pi-workflow` command registration, unused isolated sessions, and verified cleanup. An earlier same-Task-5 run also passed while fingerprinting the real user Pi tree. Two intervening reruns were intentionally not counted because another live Pi session changed only `~/.pi/agent/sessions` during their before/after window; the gate correctly failed that concurrent observation rather than claiming unchanged user state.
 
-The complete successful E17, E31, and two-task E40 samples documented above were executed against the Task 4 runtime implementation committed as `0078af244b85d53b71bb1a93127d099d97fcf6bd`. Task 5 adds documentation/help, enriched success receipt fields, and the structured-review ambiguity fix. Final-head live reruns were fail-fast and fully cleaned but could not complete because the configured provider returned external capacity errors:
+The complete E17 and E31 regression samples remain as documented above. The hardened Task 5 candidate itself completed the full enriched two-task E40 runtime as `repo-d01`: exact production dependency reconciliation passed, both explicit dev/review pairs completed, delivery reached `2/2`, main remained unchanged, idle close succeeded, and all six cleanup assertions were true.
+
+Earlier final-candidate attempts were fail-fast and fully cleaned when the configured provider returned external capacity errors:
 
 - E40 `repo-u8x`: task-01 dev run `828f7283-3397-4678-96b1-06d39ba9b5f8` integrated commit `4f254d6e51fa230020be659788edcbae2057dce5`; review run `628cbfb5-0d71-4333-98e7-531fe68b8ebd`, child `21a26e13`, ended `partial-cleanup` with `delegation status=failed:Our servers are currently overloaded. Please try again later.`
 - E31 `repo-kuw`: dev run `5e244605-dbc9-452d-bfc0-6422595736cc`, child `35950ce3`, ended `partial-cleanup` with the same provider overload before any integration.
 
-These are recorded as external capacity failures, not passing runtime samples and not product assertion failures. Both runs proved immediate terminal-state propagation and complete cleanup; no pane, child process, worktree, branch, runtime root, probe, or disposable repository remained. A new enriched success receipt can be captured later by rerunning the same checked-in command when provider capacity is available; the prior complete `repo-9uz` sample remains the positive E40 acceptance evidence.
+These are external capacity failures, not passing samples and not product assertion failures. They prove immediate terminal-state propagation and the same six cleanup assertions. A separate manager-side `ps` check observed no matching child process after the failures, but process absence is not represented as a seventh smoke assertion. The later `repo-d01` success supersedes the earlier `repo-9uz` positive sample for final E40 acceptance.
 
 The exact pi-subagents fork was also checked from commit `70a141cb32279659c2ea2682f6f0063b085cfa2d` under an isolated `HOME`:
 

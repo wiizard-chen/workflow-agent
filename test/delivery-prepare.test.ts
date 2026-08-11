@@ -7,7 +7,7 @@ import { createHash as cryptoCreateHash } from "node:crypto";
 import { prepareDelivery, type DeliveryPrepareDeps } from "../extensions/workflow/delivery.ts";
 import { cmdPrepare } from "../extensions/workflow/commands/prepare.ts";
 import type { WorkflowState } from "../extensions/lib.ts";
-import type { BdIssue } from "../extensions/bd.ts";
+import type { BdIssue, DependencyEdge } from "../extensions/bd.ts";
 
 function fixture() {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wf-delivery-")));
@@ -32,13 +32,16 @@ function fixture() {
     { id: "task-1", title: "one", issue_type: "task", status: "open", assignee: null } as BdIssue,
     { id: "task-2", title: "two", issue_type: "task", status: "open", assignee: null } as BdIssue,
   ];
+  const dependencyEdges: DependencyEdge[] = [
+    { issue_id: "task-2", depends_on_id: "task-1", type: "blocks" },
+  ];
   const layout = { commonDir: path.join(root, ".git"), repositoryRoot: root, worktreeBase: runtime, worktreePath: path.join(runtime, "epic-1"), branch: "epic/epic-1", branchRef: "refs/heads/epic/epic-1", epicId: "epic-1" };
   const deps: DeliveryPrepareDeps = {
-    states: () => [workflow], children: () => issues, assign: (_repo, id) => { issues.find((i) => i.id === id)!.assignee = "pi-workflow.dev"; },
+    states: () => [workflow], children: () => issues, dependencyEdges: () => dependencyEdges, assign: (_repo, id) => { issues.find((i) => i.id === id)!.assignee = "pi-workflow.dev"; },
     head: () => "0123456789012345678901234567890123456789", readFile: (file) => fs.readFileSync(file, "utf8"),
     sha256: (file) => createHash(fs.readFileSync(file)), resolveLayout: () => layout, now: () => "2026-01-01T00:00:00.000Z",
   };
-  return { root, runtime, workflow, issues, deps };
+  return { root, runtime, workflow, issues, dependencyEdges, deps };
 }
 
 function cleanup(f: ReturnType<typeof fixture>): void {
@@ -141,6 +144,20 @@ test("missing and extra Beads children fail closed", () => {
       else f.issues.push({ id: "task-3", title: "extra", issue_type: "task", status: "open", assignee: null } as BdIssue);
       assert.throws(() => prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps }), (error: unknown) => (error as { code?: string }).code === "TASK_GRAPH_DRIFT");
       assert.equal(f.issues.every((task) => !task.assignee), true);
+    } finally { cleanup(f); }
+  }
+});
+
+test("missing, reversed, extra, and external Beads dependency edges fail closed", () => {
+  for (const change of ["missing", "reversed", "extra", "external"] as const) {
+    const f = fixture();
+    try {
+      if (change === "missing") f.dependencyEdges.length = 0;
+      if (change === "reversed") f.dependencyEdges.splice(0, 1, { issue_id: "task-1", depends_on_id: "task-2", type: "blocks" });
+      if (change === "extra") f.dependencyEdges.push({ issue_id: "task-1", depends_on_id: "task-2", type: "blocks" });
+      if (change === "external") f.dependencyEdges.splice(0, 1, { issue_id: "task-2", depends_on_id: "outside-task", type: "blocks" });
+      assert.throws(() => prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps }), (error: unknown) => (error as { code?: string }).code === "TASK_GRAPH_DRIFT", change);
+      assert.equal(f.issues.every((task) => !task.assignee), true, change);
     } finally { cleanup(f); }
   }
 });

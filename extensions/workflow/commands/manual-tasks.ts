@@ -112,6 +112,11 @@ function requireCleanPane(deps: ManualTaskCommandDeps, context: PaneExecutionCon
   if (canonicalCwd !== context.worktreePath) throw new Error(`pane cwd canonical identity mismatch:${canonicalCwd}`);
   const head = runGit(deps, context.worktreePath, ["rev-parse", "HEAD"]);
   if (!/^[0-9a-f]{40}$/.test(head)) throw new Error(`invalid pane HEAD:${head}`);
+  const controllerTracked = runGit(deps, context.worktreePath, ["diff", "--name-only", "--", ".pi-subagents"]);
+  const controllerStaged = runGit(deps, context.worktreePath, ["diff", "--cached", "--name-only", "--", ".pi-subagents"]);
+  if (controllerTracked || controllerStaged) {
+    throw new Error(`pane controller metadata 包含 tracked/staged mutation:\n${[controllerTracked, controllerStaged].filter(Boolean).join("\n")}`);
+  }
   const status = runGit(deps, context.worktreePath, [
     "status", "--porcelain=v1", "--untracked-files=all", "--", ".", ":(exclude).pi-subagents", ":(exclude).pi-subagents/**",
   ]);
@@ -435,7 +440,7 @@ function buildReviewPrompt(input: { taskId: string; specPath: string; manifestPa
     `commitSha: ${input.manifest.commitSha}`,
     `patchPath: ${input.manifest.patchPath}`,
     "Before judging, verify cwd, manifest bindings, git HEAD=commitSha, and inspect exactly baseline..commitSha plus untracked/status evidence. Remain read-only.",
-    "Treat .pi-subagents/** as controller-owned runtime metadata and the only permitted status/untracked exception; exclude it from cleanliness checks and do not fail or request clarification solely because it exists. Any other staged, unstaged, or untracked residual fails review.",
+    "Treat only untracked .pi-subagents/** as controller-owned runtime metadata and the sole permitted status exception; do not fail or request clarification solely because that untracked metadata exists. Any tracked/staged change under .pi-subagents, or any other staged, unstaged, or untracked residual, fails review.",
     "Do not call contact_supervisor, intercom, or any detach/clarification path. If evidence is insufficient or you cannot decide, return a fail JSON bound to this envelope.",
     "Return exactly: taskId, baseline, commitSha, verdict(pass|fail), issues, summary. Bind the values exactly to this envelope.",
   ].join("\n");

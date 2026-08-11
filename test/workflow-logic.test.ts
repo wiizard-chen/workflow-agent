@@ -32,6 +32,7 @@ import {
   comment,
   create,
   depAdd,
+  dependencyEdges,
   list as listIssues,
   reopen,
   type BdExec,
@@ -203,6 +204,21 @@ console.log("bd.ts — BdExec argv correctness:");
     "depAdd() preserves dependent-then-dependency argument order",
     calls[0][0] === "dep" && calls[0][1] === "add" && calls[0][2] === "bd-child" && calls[0][3] === "bd-parent-blocker",
     JSON.stringify(calls[0]),
+  );
+}
+
+{
+  const calls: string[][] = [];
+  const fakeExec: BdExec = (_repo, args): BdExecResult => {
+    calls.push(args);
+    return { code: 0, stdout: JSON.stringify([{ issue_id: "task-2", depends_on_id: "task-1", type: "blocks" }]), stderr: "" };
+  };
+  const edges = dependencyEdges("/repo", ["task-1", "task-2"], fakeExec);
+  check(
+    "dependencyEdges() batch-reads exact blocks edges",
+    JSON.stringify(calls[0]) === JSON.stringify(["dep", "list", "task-1", "task-2", "--type", "blocks", "--json"])
+      && edges.length === 1 && edges[0].issue_id === "task-2" && edges[0].depends_on_id === "task-1",
+    JSON.stringify({ calls, edges }),
   );
 }
 

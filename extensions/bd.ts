@@ -204,6 +204,26 @@ export function depAdd(
   requireOk(exec(repo, ["dep", "add", dependent, dependency, "--type", type]), "dep add");
 }
 
+export interface DependencyEdge {
+  issue_id: string;
+  depends_on_id: string;
+  type: "blocks";
+}
+
+/** Read the exact blocking dependency edges for one or more issues. */
+export function dependencyEdges(repo: string, issueIds: string[], exec: BdExec = defaultBdExec): DependencyEdge[] {
+  if (issueIds.length === 0) return [];
+  const values = parseJson<unknown[]>(exec(repo, ["dep", "list", ...issueIds, "--type", "blocks", "--json"]), "dep list");
+  return values.map((value) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("bd dep list returned invalid edge");
+    const edge = value as Record<string, unknown>;
+    if (typeof edge.issue_id !== "string" || !edge.issue_id || typeof edge.depends_on_id !== "string" || !edge.depends_on_id || edge.type !== "blocks") {
+      throw new Error(`bd dep list returned invalid blocking edge: ${JSON.stringify(value)}`);
+    }
+    return { issue_id: edge.issue_id, depends_on_id: edge.depends_on_id, type: "blocks" };
+  });
+}
+
 /** List child issues of a parent (the subtasks of an epic). */
 export function children(repo: string, parentId: string, exec: BdExec = defaultBdExec): BdIssue[] {
   return parseJson<BdIssue[]>(exec(repo, ["children", parentId, "--json"]), "children");

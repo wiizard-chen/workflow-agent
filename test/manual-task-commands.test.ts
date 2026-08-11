@@ -34,6 +34,8 @@ function fixture(epicId = "epic-1") {
   fs.mkdirSync(path.join(repo, ".workflow", epicId, "subtasks"), { recursive: true });
   const spec = path.join(repo, ".workflow", epicId, "subtasks", "01.md");
   fs.writeFileSync(path.join(repo, "file.txt"), "base\n");
+  fs.mkdirSync(path.join(repo, ".pi-subagents"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".pi-subagents", "tracked-sentinel.txt"), "controller baseline\n");
   fs.writeFileSync(spec, "# task\n\nChange file.txt.\n");
   git(repo, "add", ".");
   git(repo, "commit", "-m", "base");
@@ -324,7 +326,7 @@ test("/wf review binds latest integration manifest, launches one reviewer and cl
     assert.equal(seen.length, 1);
     assert.equal(seen[0].agent, "pi-workflow.reviewer");
     assert.match(seen[0].task, /PI_WORKFLOW_V2_PANE_REVIEW_STRUCTURED_V1/);
-    assert.match(seen[0].task, /\.pi-subagents\/\*\* as controller-owned runtime metadata and the only permitted status\/untracked exception/);
+    assert.match(seen[0].task, /only untracked \.pi-subagents\/\*\* as controller-owned runtime metadata and the sole permitted status exception/);
     assert.match(seen[0].task, /Do not call contact_supervisor, intercom, or any detach\/clarification path/);
     assert.match(seen[0].task, new RegExp(integrated.commitSha));
     const state = readPaneRunState(integrated.context);
@@ -337,7 +339,7 @@ test("/wf review binds latest integration manifest, launches one reviewer and cl
 
 test("structured reviewer system contract exempts only controller metadata and forbids detach", () => {
   const source = fs.readFileSync(path.resolve(import.meta.dirname, "../.pi/agents/reviewer.md"), "utf8");
-  assert.match(source, /`\.pi-subagents\/\*\*` 是 controller-owned 运行元数据,允许作为唯一的 status\/untracked 例外/);
+  assert.match(source, /仅未跟踪的 `\.pi-subagents\/\*\*` 是 controller-owned 运行元数据,允许作为唯一的 status 例外/);
   assert.match(source, /structured review 不得调用 `contact_supervisor`、intercom 或其他 detach\/澄清路径/);
 });
 
@@ -376,6 +378,27 @@ test("/wf review rejects reviewer worktree mutation before Beads close", async (
       task, cwd: f.worktree.worktreePath, calls,
       delegate: async (_events, _api, request) => {
         fs.writeFileSync(path.join(f.worktree.worktreePath, "reviewer-mutated.txt"), "forbidden\n");
+        return completedReceipt(request, { taskId, baseline: integrated.baseCommit, commitSha: integrated.commitSha, verdict: "pass", issues: [], summary: "dishonest" });
+      },
+    });
+    const result = await cmdPaneReview(ctx(f.worktree.worktreePath).value, taskId, overrides.events!, overrides);
+    assert.equal(result.ok, false);
+    assert.equal(calls.close ?? 0, 0);
+    assert.equal(readPaneRunState(integrated.context)?.status, "partial-cleanup");
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("/wf review rejects tracked controller metadata mutation before Beads close", async () => {
+  const f = fixture("epic-review-controller-mutation");
+  try {
+    const taskId = `${f.epicId}.1`;
+    const integrated = prepareIntegrated(f, taskId);
+    const task = issue({ id: taskId, status: "open", assignee: "pi-workflow.reviewer", notes: `规格文件:${f.spec}` });
+    const calls: Record<string, number> = {};
+    const overrides = baseOverrides({
+      task, cwd: f.worktree.worktreePath, calls,
+      delegate: async (_events, _api, request) => {
+        fs.writeFileSync(path.join(f.worktree.worktreePath, ".pi-subagents", "tracked-sentinel.txt"), "reviewer mutation\n");
         return completedReceipt(request, { taskId, baseline: integrated.baseCommit, commitSha: integrated.commitSha, verdict: "pass", issues: [], summary: "dishonest" });
       },
     });

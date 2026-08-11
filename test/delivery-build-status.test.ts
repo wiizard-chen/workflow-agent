@@ -7,7 +7,7 @@ import * as path from "node:path";
 import test from "node:test";
 import { cmdPaneBuild, cmdPaneStatus } from "../extensions/workflow/commands/panes.ts";
 import { readDeliveryManifest, readDeliveryBinding, validateDeliveryBinding, persistDeliveryBinding, createDeliveryBinding, type DeliveryManifest } from "../extensions/workflow/delivery.ts";
-import type { BdIssue } from "../extensions/bd.ts";
+import type { BdIssue, DependencyEdge } from "../extensions/bd.ts";
 
 function sha(file: string): string { return createHash("sha256").update(fs.readFileSync(file)).digest("hex"); }
 function git(repo: string, ...args: string[]): string { return execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim(); }
@@ -42,8 +42,9 @@ function fixture() {
   fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
   const layout = { commonDir: path.join(repo, ".git"), repositoryRoot: repo, worktreeBase: external, worktreePath, branch: "epic/epic-1", branchRef: "refs/heads/epic/epic-1", epicId: "epic-1" };
   const children = [issue("epic-1.1", "open")];
-  const check = (m = manifest, l = layout, c = children, h = baselineHead, wh?: string) => validateDeliveryBinding({ manifest: m, layout: l, repositoryRoot: repo, children: c, head: h, worktreeHead: wh });
-  return { repo, external, worktreePath, runtimeRoot, prdPath, splitPath, manifestPath, manifest, layout, children, baselineHead, check };
+  const dependencyEdges: DependencyEdge[] = [];
+  const check = (m = manifest, l = layout, c = children, h = baselineHead, wh?: string, edges = dependencyEdges) => validateDeliveryBinding({ manifest: m, layout: l, repositoryRoot: repo, children: c, dependencyEdges: edges, head: h, worktreeHead: wh });
+  return { repo, external, worktreePath, runtimeRoot, prdPath, splitPath, manifestPath, manifest, layout, children, dependencyEdges, baselineHead, check };
 }
 function cleanup(f: { repo: string; external: string }): void { fs.rmSync(f.repo, { recursive: true, force: true }); fs.rmSync(f.external, { recursive: true, force: true }); }
 
@@ -59,12 +60,17 @@ function commandDeps(f: ReturnType<typeof fixture>, options: { binding?: boolean
       calls.push(["status", request]);
       return { ok: true, data: { state: "open", projectRoot: f.worktreePath, ownership: "verified", safeToClose: false, trust: "human-verification-required", binding: { paneId: "pane-1", projectRoot: f.worktreePath }, runtime: { paneId: "pane-1", agentStatus: "idle" } } };
     },
+    async closeProjectPane(request: any) {
+      calls.push(["close", request]);
+      return { ok: true, data: { disposition: "closed", binding: { paneId: "pane-1" } } };
+    },
   };
   const worktree = { path: f.worktreePath, head: options.head ?? f.baselineHead, branchRef: f.layout.branchRef, branch: f.layout.branch, epicId: f.layout.epicId, bare: false, detached: false, owned: true };
   let worktreeEnsured = options.binding !== false;
   const deps: any = {
     showEpic: () => ({ id: f.layout.epicId, title: "Epic", issue_type: "epic", status: "open", priority: 1, owner: null, created_at: "", updated_at: "" }),
     children: () => f.children,
+    dependencyEdges: () => f.dependencyEdges,
     readyTasks: () => [{ ...f.children[0], assignee: "pi-workflow.dev" }],
     listWorktrees: () => options.binding === false ? [] : [worktree],
     resolveLayout: () => f.layout,
@@ -75,7 +81,7 @@ function commandDeps(f: ReturnType<typeof fixture>, options: { binding?: boolean
     readDeliveryBinding: (file: string) => options.binding === false ? undefined : readDeliveryBinding(file),
     branchExists: () => options.branchExists ?? worktreeEnsured,
     branchHead: () => options.head ?? f.baselineHead,
-    gitHead: () => f.baselineHead,
+    gitHead: (repoPath: string) => repoPath === f.worktreePath ? (options.head ?? f.baselineHead) : f.baselineHead,
     ensureWorktree: () => {
       calls.push(["ensure"]);
       worktreeEnsured = true;
@@ -100,12 +106,12 @@ test("manifest-bound build/status identity accepts matching canonical Git inputs
   finally { cleanup(f); }
 });
 
-test("manifest binding rejects main, PRD, split, task, branch, worktree, and baseline drift", () => {
-  const cases = ["main", "prd", "split", "task", "branch", "worktree", "baseline"] as const;
+test("manifest binding rejects main, PRD, split, task, dependency, branch, worktree, and baseline drift", () => {
+  const cases = ["main", "prd", "split", "task", "dependency", "branch", "worktree", "baseline"] as const;
   for (const name of cases) {
     const f = fixture();
     try {
-      let expectedCode = name === "task" ? "TASK_GRAPH_DRIFT" : "IDENTITY_DRIFT";
+      let expectedCode = name === "task" || name === "dependency" ? "TASK_GRAPH_DRIFT" : "IDENTITY_DRIFT";
       if (name === "main" || name === "baseline") { expectedCode = "BASELINE_DRIFT"; assert.throws(() => f.check(f.manifest, f.layout, f.children, "f".repeat(40)), (error: unknown) => (error as { code?: string }).code === expectedCode); continue; }
       if (name === "prd") fs.appendFileSync(f.prdPath, "drift\n");
       if (name === "split") {
@@ -114,6 +120,7 @@ test("manifest binding rejects main, PRD, split, task, branch, worktree, and bas
         fs.writeFileSync(f.splitPath, `${JSON.stringify(split)}\n`);
       }
       if (name === "task") f.children.push(issue("unexpected"));
+      if (name === "dependency") f.dependencyEdges.push({ issue_id: "epic-1.1", depends_on_id: "outside-task", type: "blocks" });
       if (name === "branch") f.layout.branch = "epic/other";
       if (name === "worktree") f.layout.worktreePath = path.join(f.external, "other");
       assert.throws(() => f.check(), (error: unknown) => (error as { code?: string }).code === expectedCode, name);
@@ -377,7 +384,42 @@ test("manifest-bound build re-reads branch object id before pane open", async ()
     command.deps.branchHead = () => "f".repeat(40);
     const result = await cmdPaneBuild({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, command.deps);
     assert.equal(result[0].ok, false);
-    assert.match(result[0].error ?? "", /branch HEAD drift/);
+    assert.match(result[0].error ?? "", /HEAD drift/);
     assert.equal(command.calls.some(([name]: any[]) => name === "open"), false);
   } finally { cleanup(f); }
+});
+
+test("manifest-bound build revalidates manifest, Beads graph, and ref after pane open and rolls back idle pane", async () => {
+  for (const drift of ["manifest", "dependency", "ref"] as const) {
+    const f = fixture();
+    try {
+      persistDeliveryBinding(path.join(f.runtimeRoot, "delivery-binding.json"), createDeliveryBinding(f.manifest));
+      const command = commandDeps(f, { binding: true });
+      let branchHead = f.baselineHead;
+      command.deps.branchHead = () => branchHead;
+      command.deps.loadApi = async () => ({
+        PROJECT_PANES_API_VERSION: 1,
+        async openProjectPane(request: any) {
+          command.calls.push(["open", request]);
+          if (drift === "manifest") fs.appendFileSync(f.manifestPath, "\n");
+          if (drift === "dependency") f.dependencyEdges.push({ issue_id: "epic-1.1", depends_on_id: "outside-task", type: "blocks" });
+          if (drift === "ref") branchHead = "f".repeat(40);
+          return { ok: true, data: { projectRoot: f.worktreePath, binding: { paneId: "pane-1", projectRoot: f.worktreePath, herdrVersion: "herdr 0.8.0" } } };
+        },
+        async getProjectPaneStatus(request: any) {
+          command.calls.push(["status", request]);
+          return { ok: true, data: { state: "open", projectRoot: f.worktreePath, ownership: "verified", safeToClose: true, trust: "human-verification-required", binding: { paneId: "pane-1", projectRoot: f.worktreePath }, runtime: { paneId: "pane-1", agentStatus: "idle" } } };
+        },
+        async closeProjectPane(request: any) {
+          command.calls.push(["close", request]);
+          return { ok: true, data: { disposition: "closed", binding: { paneId: "pane-1" } } };
+        },
+      });
+      const result = await cmdPaneBuild({ cwd: f.repo, ui: { notify: () => {} } } as any, f.layout.epicId, command.deps);
+      assert.equal(result[0].ok, false, drift);
+      assert.equal(command.calls.some(([name]: any[]) => name === "open"), true, drift);
+      assert.equal(command.calls.some(([name, request]: any[]) => name === "close" && request.requireIdle === true), true, drift);
+      assert.match(result[0].error ?? "", drift === "manifest" ? /manifest.*drift|hash\/identity drift/ : drift === "dependency" ? /TASK_GRAPH_DRIFT|dependency/ : /HEAD drift/, drift);
+    } finally { cleanup(f); }
+  }
 });

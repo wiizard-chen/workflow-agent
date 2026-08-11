@@ -59,6 +59,7 @@ function propertyNameText(name) {
 
 function staticMemberName(expression, aliases) {
   if (ts.isParenthesizedExpression(expression)) return staticMemberName(expression.expression, aliases);
+  if (ts.isBinaryExpression(expression) && expression.operatorToken.kind === ts.SyntaxKind.CommaToken) return staticMemberName(expression.right, aliases);
   if (ts.isIdentifier(expression)) return aliases.get(expression.text) ?? expression.text;
   if (ts.isPropertyAccessExpression(expression)) {
     const base = staticMemberName(expression.expression, aliases);
@@ -416,6 +417,10 @@ function guardViolations(text) {
       violations.push("dynamic element-access call");
     }
     const member = staticMemberName(node.expression, aliases);
+    if (member === "require") {
+      violations.push("require is not allowlisted");
+      return;
+    }
     const processMethod = member?.split(".").at(-1);
     if (["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"].includes(processMethod)
       && !(member === "spawnSync" && insideNamedFunction(node, "run"))) {
@@ -548,6 +553,10 @@ test("E40 AST guards fold basic constant spellings and fail closed on dynamic se
     ["run alias", 'const r = run; r("git", ["push"], cwd);', "git merge/push"],
     ["run indirect call", 'run.call(null, "git", ["push"], cwd);', "indirect sensitive invocation"],
     ["parenthesized run", '(run)("herdr", ["pane", "run", paneId, "/wf resume"], repo);', "forbidden pane command execution"],
+    ["sequence run", '(0, run)("git", ["push"], cwd);', "git merge/push"],
+    ["sequence bd create", '(0, bd.create)("x");', "direct Beads issue creation"],
+    ["sequence spawnSync", '(0, spawnSync)("git", ["push"]);', "raw process execution outside run"],
+    ["sequence require", '(0, require)("child_process");', "require is not allowlisted"],
     ["parenthesized unchecked Pi version", '(run)(globalPi, ["--version"], process.cwd(), true);', "run command is not inspectable"],
     ["run bind alias", 'const r = run.bind(null); r("git", ["push"], cwd);', "indirect sensitive invocation"],
     ["reflect apply", 'Reflect.apply(run, null, ["git", ["push"], cwd]);', "indirect sensitive invocation"],
