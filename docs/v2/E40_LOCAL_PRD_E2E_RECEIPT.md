@@ -1,10 +1,12 @@
 # E40 Local PRD-to-Reviewed-Branch Receipt
 
-Status: **CANDIDATE — final review rerun pending after hardening fixes**
+Status: **PASS**
 Epic: `workflow-agent-c2b.34`
 Branch: `wf/e40-local-prd-e2e`
 E40 implementation baseline: `44efbcdbfd0bb313ed93eba7fa608348850b0689`
 Task 4 runtime implementation: `0078af244b85d53b71bb1a93127d099d97fcf6bd`
+Task 5 hardened acceptance candidate: `8d8ffd97e3b976877a167617c052f23fd1114c7d`
+Canonical final-review run: `e40-final-8d8ffd97e3b976877a167617c052f23fd1114c7d` — **PASS**, zero issues
 
 Validated runtime tuple:
 
@@ -219,6 +221,19 @@ env -u PI_SUBAGENT_EXTRA_AGENT_DIRS -u PI_SUBAGENT_PARENT_SESSION HOME=<isolated
 ```
 
 Result: typecheck passed; unit/integration suites passed (`713` integration tests in the reported run); the real-session E2E suite was explicitly skipped because Pi runtime packages are not installed in that isolated HOME, as designed by the upstream test gate.
+
+## Independent final acceptance
+
+The canonical `pi-workflow.final-reviewer` read the complete PRD, Task 5 specification, deterministic verify artifact, permanent receipt, and cumulative baseline diff:
+
+- runId: `e40-final-8d8ffd97e3b976877a167617c052f23fd1114c7d`
+- baseline: `44efbcdbfd0bb313ed93eba7fa608348850b0689`
+- candidate: `8d8ffd97e3b976877a167617c052f23fd1114c7d`
+- cumulative diff SHA-256: `89b1f4a1eaa041448d3c262eb6e1250ce76b5c1a0614c3ae3ef55f444a8c6837`
+- verdict: **pass**
+- issues: none
+
+The reviewer explicitly confirmed the fixes for exact Beads `blocks` edges, same-FD input snapshots, pre/post-pane-open task/ref revalidation with idle rollback, comma-sequence AST rejection, untracked-only `.pi-subagents` exemption, accurate six-field cleanup evidence, the hardened `repo-d01` live pass, SPIKE-4 remaining pending/disabled, and no merge/push.
 
 ## Cleanup and branch policy
 
