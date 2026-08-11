@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { cmdPaneBuild, cmdPaneClose, cmdPaneStatus } from "../extensions/workflow/commands/panes.ts";
 import { materializeProductionSplit } from "../extensions/workflow/tools/split.ts";
 import { prepareDelivery } from "../extensions/workflow/delivery.ts";
@@ -11,6 +12,8 @@ import { readPaneRunState, resolveCurrentEpicPane } from "../extensions/workflow
 import { loadProjectPanesApi, PINNED_PI_SUBAGENTS_COMMIT } from "../extensions/workflow/project-pane-api.ts";
 import { commitArtifacts, reqPath, saveState } from "../extensions/lib.ts";
 import { ensureRequirementDirs } from "../extensions/workflow/runtime.ts";
+import { assertRunDidNotFail, waitUntil } from "./runtime-run-state.mjs";
+import { copyFixtureToProbe, withTemporaryProbe } from "./runtime-probe-fixture.mjs";
 import * as bd from "../extensions/bd.ts";
 
 if (process.env.HERDR_ENV !== "1" || !process.env.HERDR_PANE_ID) {
@@ -41,17 +44,8 @@ function sendPaneCommand(paneId, command, repo) {
   run("herdr", ["pane", "send-keys", paneId, "enter"], repo);
 }
 
-async function waitUntil(label, predicate, timeoutMs = 600_000, intervalMs = 250) {
-  const deadline = Date.now() + timeoutMs;
-  let last;
-  while (Date.now() < deadline) {
-    try {
-      last = await predicate();
-      if (last) return last;
-    } catch (error) { last = error; }
-    await new Promise((resolve) => setTimeout(resolve, intervalMs));
-  }
-  throw new Error(`Timed out waiting for ${label}: ${last instanceof Error ? last.message : JSON.stringify(last)}`);
+async function waitForPaneMatch(paneId, repo, pattern, label, timeoutMs = 60_000, lines = "800") {
+  return waitUntil(label, () => pattern.test(paneText(paneId, repo, lines)) ? true : undefined, timeoutMs, 250);
 }
 
 function taskIdsReady(repo, epicId) {
@@ -138,9 +132,56 @@ async function assertQuietWindow(context, repo, taskId, runsRoot, expected, dura
   assert.deepEqual(quietRunSnapshot(context, repo, taskId, runsRoot), expected, "no-auto-next quiet window final state");
 }
 
+function assertBehavioralModule(worktree, taskId) {
+  const mathUrl = `${pathToFileURL(path.join(worktree, "src", "math.js")).href}?e40=${taskId}-${Date.now()}`;
+  return import(mathUrl).then((math) => {
+    assert.equal(math.add(2, 3), 5, `${taskId}: add must execute and return 5`);
+    assert.equal(math.multiply(6, 7), 42, `${taskId}: multiply must execute and return 42`);
+    if (taskId === taskIds[1]) {
+      assert.equal(math.subtract(9, 4), 5, `${taskId}: subtract must execute and return 5`);
+    }
+    assert.equal(fs.readFileSync(path.join(worktree, "src", "banner.txt"), "utf8"), "E40 integrated\n", `${taskId}: banner bytes must be exact`);
+  });
+}
+
+function assertProbeNpmTest(worktree, taskId, label, mutate) {
+  return withTemporaryProbe(`wf-e40-${taskId}-${label}-probe-`, (probe) => {
+    copyFixtureToProbe(worktree, probe);
+    if (mutate) mutate(probe);
+    const result = run("npm", ["test"], probe, true);
+    if (mutate) assert.notEqual(result.status, 0, `${taskId}/${label}: npm test must fail for the mutation; stderr=${result.stderr}`);
+    else assert.equal(result.status, 0, `${taskId}/${label}: npm test must pass for the integrated fixture; stderr=${result.stderr}`);
+  });
+}
+
+function writeMutatedMathModule(probe, taskId, operation) {
+  const wrongAdd = operation === "add";
+  const wrongMultiply = operation === "multiply";
+  const wrongSubtract = operation === "subtract";
+  const lines = [
+    `export function add(a, b) { return ${wrongAdd ? "a - b" : "a + b"}; }`,
+    `export function multiply(a, b) { return ${wrongMultiply ? "a + b" : "a * b"}; }`,
+  ];
+  if (taskId === taskIds[1]) lines.push(`export function subtract(a, b) { return ${wrongSubtract ? "a + b" : "a - b"}; }`);
+  fs.writeFileSync(path.join(probe, "src", "math.js"), `${lines.join("\n")}\n`);
+}
+
+function assertMutationProof(worktree, taskId) {
+  assertProbeNpmTest(worktree, taskId, "correct", undefined);
+  assertProbeNpmTest(worktree, taskId, "wrong-add", (probe) => writeMutatedMathModule(probe, taskId, "add"));
+  assertProbeNpmTest(worktree, taskId, "wrong-multiply", (probe) => writeMutatedMathModule(probe, taskId, "multiply"));
+  assertProbeNpmTest(worktree, taskId, "wrong-banner", (probe) => {
+    fs.writeFileSync(path.join(probe, "src", "banner.txt"), "wrong banner bytes\n");
+  });
+  if (taskId === taskIds[1]) {
+    assertProbeNpmTest(worktree, taskId, "wrong-subtract", (probe) => writeMutatedMathModule(probe, taskId, "subtract"));
+  }
+}
+
 function cleanTree(repo) {
   return run("git", ["status", "--porcelain=v1", "--untracked-files=all", "--", ".", ":(exclude).pi-subagents", ":(exclude).pi-subagents/**"], repo).stdout.trim();
 }
+
 
 const globalPi = path.join(path.dirname(process.execPath), process.platform === "win32" ? "pi.exe" : "pi");
 if (!fs.existsSync(globalPi)) throw new Error(`Global Pi executable not found beside Node: ${globalPi}`);
@@ -298,13 +339,13 @@ try {
   paneId = binding.paneId;
   cleanup.pane = false;
   assert.equal(binding.projectRoot, fs.realpathSync(worktreePath));
-  run("herdr", ["pane", "wait-output", paneId, "--match", "Trust project folder?", "--source", "recent-unwrapped", "--lines", "120", "--timeout", "15000"], repo);
+  await waitForPaneMatch(paneId, repo, /Trust project folder\?/, "Trust prompt", 15_000, "120");
   assert.match(paneText(paneId, repo, "120"), /Trust project folder\?/);
   run("herdr", ["pane", "send-keys", paneId, "enter"], repo);
   await new Promise((resolve) => setTimeout(resolve, 2500));
   sendPaneCommand(paneId, "/wf verify npm test", repo);
   commandsSent.push("/wf verify npm test");
-  run("herdr", ["pane", "wait-output", paneId, "--match", "pane verify command saved:npm test", "--source", "recent-unwrapped", "--lines", "300", "--timeout", "30000"], repo);
+  await waitForPaneMatch(paneId, repo, /pane verify command saved:npm test/, "pane verify receipt", 30_000, "300");
 
   const context = resolveCurrentEpicPane(worktreePath);
   const runOne = async (taskId, expectedBase) => {
@@ -313,36 +354,21 @@ try {
     commandsSent.push(`/wf next ${taskId}`);
     const active = await waitUntil(`${taskId} running dev receipt`, () => {
       const state = readPaneRunState(context);
+      assertRunDidNotFail(state, { taskId, kind: "dev", label: "dev startup" });
       return state?.taskId === taskId && state.kind === "dev" && state.status === "running" ? state : undefined;
     }, 120_000);
     const integrated = await waitUntil(`${taskId} dev integration completion`, () => {
       const state = readPaneRunState(context);
-      if (state?.runId === active.runId && ["partial-cleanup", "integration-failed"].includes(state.status)) {
-        throw new Error(`dev run failed:${state.status}:${state.error}`);
-      }
+      assertRunDidNotFail(state, { taskId, kind: "dev", runId: active.runId, label: "dev integration" });
       return state?.runId === active.runId && state.status === "completed" && state.commitSha ? state : undefined;
     }, 900_000, 500);
-    run("herdr", ["pane", "wait-output", paneId, "--match", "integrated commit=", "--source", "recent-unwrapped", "--lines", "800", "--timeout", "60000"], repo);
+    await waitForPaneMatch(paneId, repo, new RegExp(`${taskId} run=${active.runId} integrated`), `${taskId} pane integration receipt`);
     assert.equal(run("git", ["rev-parse", "HEAD"], worktreePath).stdout.trim(), integrated.commitSha);
     assert.equal(run("git", ["rev-parse", "HEAD^"], worktreePath).stdout.trim(), expectedBase);
     assert.equal(run("git", ["log", "-1", "--format=%s"], worktreePath).stdout.trim(), `wf task ${taskId} (run=${active.runId})`);
     assert.equal(run("npm", ["test"], worktreePath).status, 0);
-    const testSource = fs.readFileSync(path.join(worktreePath, "test", "math.test.js"), "utf8");
-    const mathSource = fs.readFileSync(path.join(worktreePath, "src", "math.js"), "utf8");
-    assert.match(mathSource, /export function add\s*\(/);
-    assert.match(testSource, /add\(2,\s*3\)/);
-    if (taskId === taskIds[0]) {
-      assert.match(mathSource, /export function multiply\s*\(/);
-      assert.equal(fs.readFileSync(path.join(worktreePath, "src", "banner.txt"), "utf8"), "E40 integrated\n");
-      assert.match(testSource, /multiply\(6,\s*7\)/);
-      assert.match(testSource, /E40 integrated/);
-    } else {
-      assert.match(mathSource, /export function multiply\s*\(/);
-      assert.match(mathSource, /export function subtract\s*\(/);
-      assert.match(testSource, /multiply\(6,\s*7\)/);
-      assert.match(testSource, /subtract\(9,\s*4\)/);
-      assert.equal(fs.readFileSync(path.join(worktreePath, "src", "banner.txt"), "utf8"), "E40 integrated\n");
-    }
+    await assertBehavioralModule(worktreePath, taskId);
+    assertMutationProof(worktreePath, taskId);
     assertBranchBinding(repo, worktreePath, branch, integrated.commitSha);
     assert.equal(cleanTree(worktreePath), "");
     assert.equal(run("git", ["merge-base", "--is-ancestor", expectedBase, integrated.commitSha], worktreePath).status, 0);
@@ -353,17 +379,14 @@ try {
 
   const first = await runOne(taskIds[0], mainBaseline);
   assert.deepEqual(taskIdsReady(repo, epicId), [taskIds[0]], "dependent task must remain blocked until review closes task 01");
-  const reviewOneCommand = `/wf review ${taskIds[0]}`;
-  sendPaneCommand(paneId, reviewOneCommand, repo);
-  commandsSent.push(reviewOneCommand);
+  sendPaneCommand(paneId, `/wf review ${taskIds[0]}`, repo);
+  commandsSent.push(`/wf review ${taskIds[0]}`);
   const reviewOne = await waitUntil("task 01 review terminal", () => {
     const state = readPaneRunState(context);
-    if (state?.taskId === taskIds[0] && state.kind === "review" && ["partial-cleanup", "review-failed"].includes(state.status)) {
-      throw new Error(`review failed:${state.status}:${state.error}`);
-    }
+    assertRunDidNotFail(state, { taskId: taskIds[0], kind: "review", label: "task 01 review" });
     return state?.taskId === taskIds[0] && state.kind === "review" && state.status === "completed" ? state : undefined;
   }, 900_000, 500);
-  run("herdr", ["pane", "wait-output", paneId, "--match", "PASS run=", "--source", "recent-unwrapped", "--lines", "800", "--timeout", "60000"], repo);
+  await waitForPaneMatch(paneId, repo, new RegExp(`PASS run=${reviewOne.runId}`), "task 01 pane review receipt");
   assert.equal(reviewOne.commitSha, first.integrated.commitSha);
   assert.equal(bd.show(repo, taskIds[0]).status, "closed");
   assert.deepEqual(taskIdsReady(repo, epicId), [taskIds[1]]);
@@ -375,17 +398,14 @@ try {
   await assertQuietWindow(context, repo, taskIds[1], context.runsRoot, quietBaseline);
 
   const second = await runOne(taskIds[1], first.integrated.commitSha);
-  const reviewTwoCommand = `/wf review ${taskIds[1]}`;
-  sendPaneCommand(paneId, reviewTwoCommand, repo);
-  commandsSent.push(reviewTwoCommand);
+  sendPaneCommand(paneId, `/wf review ${taskIds[1]}`, repo);
+  commandsSent.push(`/wf review ${taskIds[1]}`);
   const reviewTwo = await waitUntil("task 02 review terminal", () => {
     const state = readPaneRunState(context);
-    if (state?.taskId === taskIds[1] && state.kind === "review" && ["partial-cleanup", "review-failed"].includes(state.status)) {
-      throw new Error(`review failed:${state.status}:${state.error}`);
-    }
+    assertRunDidNotFail(state, { taskId: taskIds[1], kind: "review", label: "task 02 review" });
     return state?.taskId === taskIds[1] && state.kind === "review" && state.status === "completed" ? state : undefined;
   }, 900_000, 500);
-  run("herdr", ["pane", "wait-output", paneId, "--match", "PASS run=", "--source", "recent-unwrapped", "--lines", "800", "--timeout", "60000"], repo);
+  await waitForPaneMatch(paneId, repo, new RegExp(`PASS run=${reviewTwo.runId}`), "task 02 pane review receipt");
   assert.equal(reviewTwo.commitSha, second.integrated.commitSha);
   assert.equal(bd.show(repo, taskIds[1]).status, "closed");
   assert.deepEqual(taskIdsReady(repo, epicId), []);
@@ -397,8 +417,6 @@ try {
     `wf task ${taskIds[1]} (run=${second.active.runId})`,
     `wf task ${taskIds[0]} (run=${first.active.runId})`,
   ].join("\n"));
-  assert.match(fs.readFileSync(path.join(worktreePath, "src", "math.js"), "utf8"), /subtract/);
-  assert.match(fs.readFileSync(path.join(worktreePath, "src", "math.js"), "utf8"), /multiply/);
 
   const status = await cmdPaneStatus(ctx, epicId);
   assert.equal(status[0].ok, true);

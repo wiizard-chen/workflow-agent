@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { cmdPaneBuild, cmdPaneClose, cmdPaneStatus } from "../extensions/workflow/commands/panes.ts";
 import { readPaneRunState, resolveCurrentEpicPane } from "../extensions/workflow/pane-execution.ts";
 import { loadProjectPanesApi, PINNED_PI_SUBAGENTS_COMMIT } from "../extensions/workflow/project-pane-api.ts";
+import { assertRunDidNotFail, waitUntil } from "./runtime-run-state.mjs";
 
 if (process.env.HERDR_ENV !== "1" || !process.env.HERDR_PANE_ID) {
   throw new Error("E31 runtime smoke must run inside a visible Herdr pane");
@@ -36,17 +37,8 @@ function sendPaneCommand(paneId, command, repo) {
   run("herdr", ["pane", "send-keys", paneId, "enter"], repo);
 }
 
-async function waitUntil(label, predicate, timeoutMs = 600_000, intervalMs = 250) {
-  const deadline = Date.now() + timeoutMs;
-  let last;
-  while (Date.now() < deadline) {
-    try {
-      last = await predicate();
-      if (last) return last;
-    } catch (error) { last = error; }
-    await new Promise((resolve) => setTimeout(resolve, intervalMs));
-  }
-  throw new Error(`Timed out waiting for ${label}: ${last instanceof Error ? last.message : JSON.stringify(last)}`);
+async function waitForPaneMatch(paneId, repo, pattern, label, timeoutMs = 60_000, lines = "800") {
+  return waitUntil(label, () => pattern.test(paneText(paneId, repo, lines)) ? true : undefined, timeoutMs, 250);
 }
 
 const globalPi = path.join(path.dirname(process.execPath), process.platform === "win32" ? "pi.exe" : "pi");
@@ -142,34 +134,33 @@ try {
   assert.equal(binding.projectRoot, fs.realpathSync(worktreePath));
   assert.equal(binding.startupMessage, undefined);
 
-  run("herdr", ["pane", "wait-output", paneId, "--match", "Trust project folder?", "--source", "recent-unwrapped", "--lines", "120", "--timeout", "15000"], repo);
+  await waitForPaneMatch(paneId, repo, /Trust project folder\?/, "Trust prompt", 15_000, "120");
   const trustOutput = paneText(paneId, repo, "120");
   assert.match(trustOutput, /Trust project folder\?/);
   run("herdr", ["pane", "send-keys", paneId, "enter"], repo);
   await new Promise((resolve) => setTimeout(resolve, 2500));
 
   sendPaneCommand(paneId, "/wf verify npm test", repo);
-  run("herdr", ["pane", "wait-output", paneId, "--match", "pane verify command saved:npm test", "--source", "recent-unwrapped", "--lines", "300", "--timeout", "30000"], repo);
+  await waitForPaneMatch(paneId, repo, /pane verify command saved:npm test/, "pane verify receipt", 30_000, "300");
 
   sendPaneCommand(paneId, `/wf next ${taskId}`, repo);
   const context = resolveCurrentEpicPane(worktreePath);
   const active = await waitUntil("running dev receipt", () => {
     const state = readPaneRunState(context);
+    assertRunDidNotFail(state, { taskId, kind: "dev", label: "dev startup" });
     return state?.taskId === taskId && state.kind === "dev" && state.status === "running" ? state : undefined;
   }, 120_000);
   const blockedClose = await cmdPaneClose(ctx, epicId);
   assert.equal(blockedClose[0].ok, false);
-  assert.match(blockedClose[0].error, /active run 阻止 pane close/);
+  assert.match(blockedClose[0].error, /(?:active run 阻止 pane close|Pane lifecycle is already reserved:)/, "close must fail closed on either the active run or its still-held lifecycle lease");
   assert.equal(readPaneRunState(context)?.runId, active.runId);
 
   const integratedState = await waitUntil("dev integration completion", () => {
     const state = readPaneRunState(context);
-    if (state?.runId === active.runId && ["partial-cleanup", "integration-failed"].includes(state.status)) {
-      throw new Error(`dev run failed:${state.status}:${state.error}`);
-    }
+    assertRunDidNotFail(state, { taskId, kind: "dev", runId: active.runId, label: "dev integration" });
     return state?.runId === active.runId && state.status === "completed" && state.commitSha ? state : undefined;
   }, 900_000, 500);
-  run("herdr", ["pane", "wait-output", paneId, "--match", "integrated commit=", "--source", "recent-unwrapped", "--lines", "800", "--timeout", "60000"], repo);
+  await waitForPaneMatch(paneId, repo, new RegExp(`${taskId} run=${active.runId} integrated`), "pane integration receipt");
   assert.equal(run("git", ["rev-parse", "HEAD"], worktreePath).stdout.trim(), integratedState.commitSha);
   assert.equal(run("git", ["rev-parse", "HEAD^"], worktreePath).stdout.trim(), integratedState.baseCommit);
   assert.equal(run("git", ["log", "-1", "--format=%s"], worktreePath).stdout.trim(), `wf task ${taskId} (run=${active.runId})`);
@@ -188,12 +179,10 @@ try {
   sendPaneCommand(paneId, `/wf review ${taskId}`, repo);
   const reviewState = await waitUntil("review terminal", () => {
     const state = readPaneRunState(context);
-    if (state?.taskId === taskId && state.kind === "review" && ["partial-cleanup", "review-failed"].includes(state.status)) {
-      throw new Error(`review failed:${state.status}:${state.error}`);
-    }
+    assertRunDidNotFail(state, { taskId, kind: "review", label: "task review" });
     return state?.taskId === taskId && state.kind === "review" && state.status === "completed" ? state : undefined;
   }, 900_000, 500);
-  run("herdr", ["pane", "wait-output", paneId, "--match", "PASS run=", "--source", "recent-unwrapped", "--lines", "800", "--timeout", "60000"], repo);
+  await waitForPaneMatch(paneId, repo, new RegExp(`PASS run=${reviewState.runId}`), "pane review receipt");
   assert.equal(reviewState.commitSha, integratedState.commitSha);
   const closedTask = jsonFrom(run("bd", ["--dolt-auto-commit", "on", "-C", repo, "show", taskId, "--json"], repo).stdout);
   assert.equal(closedTask.status, "closed");
