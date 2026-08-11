@@ -24,6 +24,162 @@ import {
 } from "../runtime.ts";
 
 // ---------------------------------------------------------------------------
+// Production split materialization
+// ---------------------------------------------------------------------------
+
+export interface SplitSubtaskInput {
+  id: string;
+  title: string;
+  depends_on: string[];
+  spec: string;
+}
+
+export interface SplitMaterializerDependencies {
+  exists: (file: string) => boolean;
+  readManifest: (file: string) => any;
+  write: (file: string, contents: string) => void;
+  sha256File: (file: string) => string | undefined;
+  children: typeof bd.children;
+  create: typeof bd.create;
+  depAdd: typeof bd.depAdd;
+  saveState: typeof saveState;
+  slug: typeof slug;
+  now: () => string;
+}
+
+export type SplitMaterializationResult =
+  | { kind: "error"; message: string }
+  | { kind: "reuse"; existingTasks: bd.BdIssue[] }
+  | { kind: "reject"; existingTaskCount: number; manifestStatus: string; manifestPath: string }
+  | { kind: "created"; created: CreatedSplitTask[] }
+  | { kind: "partial-failure"; created: CreatedSplitTask[]; error: string; manifestPath: string };
+
+export interface CreatedSplitTask {
+  id: string;
+  logicalId: string;
+  title: string;
+  depends_on: string[];
+}
+
+const defaultSplitMaterializerDependencies: SplitMaterializerDependencies = {
+  exists: (file) => fs.existsSync(file),
+  readManifest: (file) => readJson(file),
+  write: (file, contents) => fs.writeFileSync(file, contents),
+  sha256File,
+  children: bd.children,
+  create: bd.create,
+  depAdd: bd.depAdd,
+  saveState,
+  slug,
+  now: () => new Date().toISOString(),
+};
+
+/**
+ * Materialize an approved PRD into canonical specs, Beads tasks, dependencies,
+ * and the split manifest. All process/filesystem/Beads effects are injectable
+ * so deterministic runtime fixtures can exercise this exact production path.
+ */
+export function materializeProductionSplit(args: {
+  workflow: WorkflowState;
+  canonicalPrdPath: string;
+  requestedPrdPath?: string;
+  manifestPath: string;
+  subtasks: SplitSubtaskInput[];
+  deps?: Partial<SplitMaterializerDependencies>;
+}): SplitMaterializationResult {
+  const deps = { ...defaultSplitMaterializerDependencies, ...args.deps };
+  const { workflow, canonicalPrdPath, requestedPrdPath, manifestPath, subtasks } = args;
+  if (requestedPrdPath && path.resolve(requestedPrdPath) !== path.resolve(canonicalPrdPath)) {
+    return { kind: "error", message: `错误:split 只允许当前 canonical PRD:${canonicalPrdPath}` };
+  }
+  if (!deps.exists(canonicalPrdPath)) {
+    return { kind: "error", message: `错误:PRD 文件不存在 ${canonicalPrdPath}` };
+  }
+  const prdSha256 = deps.sha256File(canonicalPrdPath)!;
+  const manifest = deps.readManifest(manifestPath);
+  const existingTasks = deps.children(workflow.repo, workflow.epicId!).filter((i) => i.issue_type === "task");
+  const decision = splitDecision(existingTasks.map((i) => i.id), manifest, prdSha256);
+  if (decision === "reuse") {
+    workflow.subtaskIds = [...new Set([...(workflow.subtaskIds || []), ...existingTasks.map((i) => i.id)])];
+    deps.saveState(workflow);
+    return { kind: "reuse", existingTasks };
+  }
+  if (decision === "reject") {
+    return {
+      kind: "reject",
+      existingTaskCount: existingTasks.length,
+      manifestStatus: manifest?.status || "missing",
+      manifestPath,
+    };
+  }
+
+  const logicalIds = new Set<string>();
+  for (const r of subtasks) {
+    if (!r?.id?.trim() || !r?.title?.trim() || !r?.spec?.trim()) {
+      return { kind: "error", message: "错误:每个 subtask 必须有非空 id/title/spec" };
+    }
+    if (logicalIds.has(r.id)) return { kind: "error", message: `错误:重复 subtask id:${r.id}` };
+    for (const dep of r.depends_on || []) {
+      if (!logicalIds.has(dep)) return { kind: "error", message: `错误:${r.id} 的依赖 ${dep} 必须指向前面已定义的 task` };
+    }
+    logicalIds.add(r.id);
+  }
+
+  const created: CreatedSplitTask[] = [];
+  deps.write(manifestPath, JSON.stringify({
+    status: "creating", prdPath: canonicalPrdPath, prdSha256,
+    intended: subtasks.map((r) => ({ id: r.id, title: r.title, depends_on: r.depends_on })),
+    created, startedAt: deps.now(),
+  }, null, 2) + "\n");
+  try {
+    const idToBd = new Map<string, string>();
+    for (const r of subtasks) {
+      const file = `subtasks/${r.id}-${deps.slug(r.title)}.md`;
+      deps.write(reqPath(workflow, file), `# ${r.title}\n\n${String(r.spec).replace(/\r/g, "")}\n`);
+      const specAbs = reqPath(workflow, file);
+      const bdId = deps.create(workflow.repo, { title: r.title, type: "task", parent: workflow.epicId, notes: `规格文件:${specAbs}` });
+      idToBd.set(r.id, bdId);
+      created.push({ id: bdId, logicalId: r.id, title: r.title, depends_on: r.depends_on || [] });
+      deps.write(manifestPath, JSON.stringify({ status: "creating", prdPath: canonicalPrdPath, prdSha256, created }, null, 2) + "\n");
+    }
+    for (const c of created) for (const depLogical of c.depends_on) {
+      const depBd = idToBd.get(depLogical);
+      if (!depBd) throw new Error(`找不到依赖映射:${depLogical}`);
+      deps.depAdd(workflow.repo, c.id, depBd, "blocks");
+    }
+    deps.write(manifestPath, JSON.stringify({
+      status: "complete", prdPath: canonicalPrdPath, prdSha256, created,
+      completedAt: deps.now(),
+    }, null, 2) + "\n");
+  } catch (e) {
+    const error = (e as Error).message;
+    deps.write(manifestPath, JSON.stringify({
+      status: "failed", prdPath: canonicalPrdPath, prdSha256, created,
+      error, failedAt: deps.now(),
+    }, null, 2) + "\n");
+    return { kind: "partial-failure", created, error, manifestPath };
+  }
+  workflow.subtaskIds = [...new Set([...(workflow.subtaskIds || []), ...created.map((c) => c.id)])];
+  deps.saveState(workflow);
+  return { kind: "created", created };
+}
+
+function renderSplitMaterialization(result: SplitMaterializationResult): { content: [{ type: "text"; text: string }]; details: {} } {
+  if (result.kind === "error") return { content: [{ type: "text", text: result.message }], details: {} };
+  if (result.kind === "reuse") {
+    return { content: [{ type: "text", text: `split 已完成,复用 ${result.existingTasks.length} 个 task:\n${result.existingTasks.map((i) => `${i.id} ${i.status} ${i.title}`).join("\n")}` }], details: {} };
+  }
+  if (result.kind === "reject") {
+    return { content: [{ type: "text", text: `错误:split state 不一致或不完整。为避免静默缺任务/重复任务,本工具拒绝继续。existingTasks=${result.existingTaskCount},manifestStatus=${result.manifestStatus},manifest:${result.manifestPath}` }], details: {} };
+  }
+  if (result.kind === "partial-failure") {
+    return { content: [{ type: "text", text: `错误:split partial failure,已记录 ${result.created.length} 个已创建 task。拒绝自动重试以避免重复:\n${result.error}\nmanifest:${result.manifestPath}` }], details: {} };
+  }
+  const summary = result.created.map((c) => `${c.id}: ${c.title}${c.depends_on.length ? ` (依赖 ${c.depends_on.join(",")})` : ""}`).join("\n");
+  return { content: [{ type: "text", text: `已确定性创建 ${result.created.length} 个 task:\n${summary}\n\n现在严格串行处理 ready task:claim → pi-workflow.dev → pi-workflow.reviewer → close/reopen。` }], details: {} };
+}
+
+// ---------------------------------------------------------------------------
 // Manager tools (registered for every session; handlers require active wf)
 // ---------------------------------------------------------------------------
 
@@ -48,74 +204,16 @@ export function registerSplitTool(pi: ExtensionAPI): void {
         return { content: [{ type: "text", text: "错误:没有活动 epic。先 /wf new。" }], details: {} };
       }
       const canonicalPrdPath = reqPath(wf, "prd.md");
-      const requestedPrdPath = (params as any).prd_path;
-      if (requestedPrdPath && path.resolve(requestedPrdPath) !== path.resolve(canonicalPrdPath)) {
-        return { content: [{ type: "text", text: `错误:split 只允许当前 canonical PRD:${canonicalPrdPath}` }], details: {} };
-      }
-      if (!fs.existsSync(canonicalPrdPath)) {
-        return { content: [{ type: "text", text: `错误:PRD 文件不存在 ${canonicalPrdPath}` }], details: {} };
-      }
-      const prdSha256 = sha256File(canonicalPrdPath)!;
       const manifestPath = reqPath(wf, "results", "split.json");
-      const manifest = readJson(manifestPath);
-      const existingTasks = bd.children(wf.repo, wf.epicId).filter((i) => i.issue_type === "task");
-      const decision = splitDecision(existingTasks.map((i) => i.id), manifest, prdSha256);
-      if (decision === "reuse") {
-        wf.subtaskIds = [...new Set([...(wf.subtaskIds || []), ...existingTasks.map((i) => i.id)])];
-        saveState(wf);
-        return { content: [{ type: "text", text: `split 已完成,复用 ${existingTasks.length} 个 task:\n${existingTasks.map((i) => `${i.id} ${i.status} ${i.title}`).join("\n")}` }], details: {} };
-      }
-      if (decision === "reject") {
-        return { content: [{ type: "text", text: `错误:split state 不一致或不完整。为避免静默缺任务/重复任务,本工具拒绝继续。existingTasks=${existingTasks.length},manifestStatus=${manifest?.status || "missing"},manifest:${manifestPath}` }], details: {} };
-      }
-
-      const rawSubs = (params as any).subtasks as any[];
-      const logicalIds = new Set<string>();
-      for (const r of rawSubs) {
-        if (!r?.id?.trim() || !r?.title?.trim() || !r?.spec?.trim()) return { content: [{ type: "text", text: "错误:每个 subtask 必须有非空 id/title/spec" }], details: {} };
-        if (logicalIds.has(r.id)) return { content: [{ type: "text", text: `错误:重复 subtask id:${r.id}` }], details: {} };
-        for (const dep of r.depends_on || []) if (!logicalIds.has(dep)) return { content: [{ type: "text", text: `错误:${r.id} 的依赖 ${dep} 必须指向前面已定义的 task` }], details: {} };
-        logicalIds.add(r.id);
-      }
-
-      const created: { id: string; logicalId: string; title: string; depends_on: string[] }[] = [];
-      fs.writeFileSync(manifestPath, JSON.stringify({
-        status: "creating", prdPath: canonicalPrdPath, prdSha256,
-        intended: rawSubs.map((r) => ({ id: r.id, title: r.title, depends_on: r.depends_on })),
-        created, startedAt: new Date().toISOString(),
-      }, null, 2) + "\n");
-      try {
-        const idToBd = new Map<string, string>();
-        for (const r of rawSubs) {
-          const file = `subtasks/${r.id}-${slug(r.title)}.md`;
-          fs.writeFileSync(reqPath(wf, file), `# ${r.title}\n\n${String(r.spec).replace(/\r/g, "")}\n`);
-          const specAbs = reqPath(wf, file);
-          const bdId = bd.create(wf.repo, { title: r.title, type: "task", parent: wf.epicId, notes: `规格文件:${specAbs}` });
-          idToBd.set(r.id, bdId);
-          created.push({ id: bdId, logicalId: r.id, title: r.title, depends_on: r.depends_on || [] });
-          fs.writeFileSync(manifestPath, JSON.stringify({ status: "creating", prdPath: canonicalPrdPath, prdSha256, created }, null, 2) + "\n");
-        }
-        for (const c of created) for (const depLogical of c.depends_on) {
-          const depBd = idToBd.get(depLogical);
-          if (!depBd) throw new Error(`找不到依赖映射:${depLogical}`);
-          bd.depAdd(wf.repo, c.id, depBd, "blocks");
-        }
-        fs.writeFileSync(manifestPath, JSON.stringify({
-          status: "complete", prdPath: canonicalPrdPath, prdSha256, created,
-          completedAt: new Date().toISOString(),
-        }, null, 2) + "\n");
-      } catch (e) {
-        fs.writeFileSync(manifestPath, JSON.stringify({
-          status: "failed", prdPath: canonicalPrdPath, prdSha256, created,
-          error: (e as Error).message, failedAt: new Date().toISOString(),
-        }, null, 2) + "\n");
-        return { content: [{ type: "text", text: `错误:split partial failure,已记录 ${created.length} 个已创建 task。拒绝自动重试以避免重复:\n${(e as Error).message}\nmanifest:${manifestPath}` }], details: {} };
-      }
-      wf.subtaskIds = [...new Set([...(wf.subtaskIds || []), ...created.map((c) => c.id)])];
-      saveState(wf);
-      setManagerSplit(true);
-      const summary = created.map((c) => `${c.id}: ${c.title}${c.depends_on.length ? ` (依赖 ${c.depends_on.join(",")})` : ""}`).join("\n");
-      return { content: [{ type: "text", text: `已确定性创建 ${created.length} 个 task:\n${summary}\n\n现在严格串行处理 ready task:claim → pi-workflow.dev → pi-workflow.reviewer → close/reopen。` }], details: {} };
+      const result = materializeProductionSplit({
+        workflow: wf,
+        canonicalPrdPath,
+        requestedPrdPath: (params as any).prd_path,
+        manifestPath,
+        subtasks: (params as any).subtasks as SplitSubtaskInput[],
+      });
+      if (result.kind === "created") setManagerSplit(true);
+      return renderSplitMaterialization(result);
     },
   });
 
