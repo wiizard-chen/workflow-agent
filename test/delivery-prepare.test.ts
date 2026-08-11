@@ -180,3 +180,92 @@ test("invocation from a linked/symlinked path is rejected", () => {
     assert.equal(f.issues.every((task) => !task.assignee), true);
   } finally { if (linked) fs.rmSync(linked, { force: true }); cleanup(f); }
 });
+
+test("identity is sampled after lock entry and stale interleaving is never persisted", () => {
+  const f = fixture();
+  let head = "0123456789012345678901234567890123456789";
+  let childrenCalls = 0;
+  const originalChildren = f.deps.children;
+  try {
+    const runtimeRoot = path.join(f.runtime, ".pi-workflow-runtime", "epic-1");
+    fs.mkdirSync(runtimeRoot, { recursive: true });
+    const lock = path.join(runtimeRoot, "delivery.lock"); fs.writeFileSync(lock, "holder\n");
+    let stateReads = 0;
+    f.deps.states = () => { stateReads++; return [f.workflow]; };
+    assert.throws(() => prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps }), (error: unknown) => (error as { code?: string }).code === "LOCKED");
+    assert.equal(stateReads, 0);
+    fs.rmSync(lock);
+    f.deps.children = (...args) => {
+      childrenCalls++;
+      if (childrenCalls === 1) {
+        const prd = path.join(f.root, ".workflow", f.workflow.reqId, "prd.md");
+        const splitPath = path.join(f.root, ".workflow", f.workflow.reqId, "results", "split.json");
+        fs.writeFileSync(prd, "# changed while contender entered\n");
+        const split = JSON.parse(fs.readFileSync(splitPath, "utf8"));
+        split.prdSha256 = cryptoCreateHash("sha256").update(fs.readFileSync(prd)).digest("hex");
+        fs.writeFileSync(splitPath, JSON.stringify(split));
+        head = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+      }
+      return originalChildren(...args);
+    };
+    f.deps.head = () => head;
+    assert.throws(() => prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps }), (error: unknown) => (error as { code?: string }).code === "IDENTITY_DRIFT");
+    assert.equal(fs.existsSync(path.join(runtimeRoot, "delivery.json")), false, "stale identity must not be persisted");
+  } finally { cleanup(f); }
+});
+
+test("mutate-then-throw with failed children reconciliation persists indeterminate evidence", () => {
+  const f = fixture();
+  let failChildren = false;
+  try {
+    f.deps.assign = (_repo, id) => {
+      f.issues.find((issue) => issue.id === id)!.assignee = "pi-workflow.dev";
+      failChildren = true;
+      throw new Error("assign applied then threw");
+    };
+    f.deps.children = () => {
+      if (failChildren) throw new Error("children unavailable");
+      return f.issues;
+    };
+    const failed = prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps });
+    assert.equal(failed.kind, "failed");
+    assert.equal(failed.manifest.assignment.reconciliation, "indeterminate");
+    assert.deepEqual(failed.manifest.assignment.assignedTaskIds, []);
+    assert.deepEqual(failed.manifest.assignment.pendingTaskIds, []);
+    assert.match(failed.manifest.assignment.error ?? "", /reconciliation unavailable/);
+    failChildren = false;
+    f.deps.assign = (_repo, id) => { f.issues.find((issue) => issue.id === id)!.assignee = "pi-workflow.dev"; };
+    const recovered = prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps });
+    assert.equal(recovered.kind, "complete");
+    assert.deepEqual(recovered.manifest.assignment.assignedTaskIds, ["task-1", "task-2"]);
+  } finally { cleanup(f); }
+});
+
+test("identity drift after the first assignment prevents stale checkpoints and later assignments", () => {
+  const f = fixture();
+  let head = "0123456789012345678901234567890123456789";
+  let assignCalls = 0;
+  try {
+    f.deps.head = () => head;
+    f.deps.assign = (_repo, id) => {
+      assignCalls++;
+      f.issues.find((issue) => issue.id === id)!.assignee = "pi-workflow.dev";
+      if (assignCalls === 1) {
+        const prd = path.join(f.root, ".workflow", f.workflow.reqId, "prd.md");
+        const splitPath = path.join(f.root, ".workflow", f.workflow.reqId, "results", "split.json");
+        fs.writeFileSync(prd, "# changed after first assignment\n");
+        const split = JSON.parse(fs.readFileSync(splitPath, "utf8"));
+        split.prdSha256 = cryptoCreateHash("sha256").update(fs.readFileSync(prd)).digest("hex");
+        fs.writeFileSync(splitPath, JSON.stringify(split));
+        head = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+      }
+    };
+    assert.throws(() => prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps }), (error: unknown) => (error as { code?: string }).code === "IDENTITY_DRIFT");
+    assert.equal(assignCalls, 1, "identity drift must stop before assigning the next task");
+    assert.equal(f.issues[0].assignee, "pi-workflow.dev");
+    assert.equal(f.issues[1].assignee, null);
+    const manifest = JSON.parse(fs.readFileSync(path.join(f.runtime, ".pi-workflow-runtime", "epic-1", "delivery.json"), "utf8"));
+    assert.deepEqual(manifest.assignment.assignedTaskIds, []);
+    assert.deepEqual(manifest.assignment.pendingTaskIds, ["task-1", "task-2"]);
+  } finally { cleanup(f); }
+});

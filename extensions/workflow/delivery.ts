@@ -38,6 +38,7 @@ export interface DeliveryManifest {
     pendingTaskIds: string[];
     failedTaskId?: string;
     error?: string;
+    reconciliation?: "indeterminate";
   };
   startedAt: string;
   updatedAt: string;
@@ -226,19 +227,24 @@ function validateDeliveryManifest(value: unknown, file: string): DeliveryManifes
       }
     }
   }
-  const assignmentKeys = new Set(["assignedTaskIds", "pendingTaskIds", "failedTaskId", "error"]);
+  const assignmentKeys = new Set(["assignedTaskIds", "pendingTaskIds", "failedTaskId", "error", "reconciliation"]);
   if (!isRecord(value.assignment) || [...Object.keys(value.assignment)].some((key) => !assignmentKeys.has(key)) || !Array.isArray(value.assignment.assignedTaskIds) || !Array.isArray(value.assignment.pendingTaskIds)) {
     throw new DeliveryPrepareError("INVALID_MANIFEST", "manifest.assignment shape 无效");
   }
   const assigned = value.assignment.assignedTaskIds;
   const pending = value.assignment.pendingTaskIds;
-  if (![...assigned, ...pending].every((id) => typeof id === "string" && taskIds.has(id))) {
+  const indeterminate = value.assignment.reconciliation === "indeterminate";
+  if (value.assignment.reconciliation !== undefined && !indeterminate) throw new DeliveryPrepareError("INVALID_MANIFEST", "assignment.reconciliation 无效");
+  if (indeterminate && (assigned.length !== 0 || pending.length !== 0 || value.assignment.failedTaskId !== undefined)) {
+    throw new DeliveryPrepareError("INVALID_MANIFEST", "indeterminate reconciliation 不得声称 assignment partition");
+  }
+  if (!indeterminate && ![...assigned, ...pending].every((id) => typeof id === "string" && taskIds.has(id))) {
     throw new DeliveryPrepareError("INVALID_MANIFEST", "assignment 含未知 task id");
   }
-  if (new Set(assigned).size !== assigned.length || new Set(pending).size !== pending.length || assigned.some((id) => pending.includes(id)) || new Set([...assigned, ...pending]).size !== taskIds.size) {
+  if (!indeterminate && (new Set(assigned).size !== assigned.length || new Set(pending).size !== pending.length || assigned.some((id) => pending.includes(id)) || new Set([...assigned, ...pending]).size !== taskIds.size)) {
     throw new DeliveryPrepareError("INVALID_MANIFEST", "assignment 必须是不重叠且完整的 task partition");
   }
-  if (value.assignment.failedTaskId !== undefined && (typeof value.assignment.failedTaskId !== "string" || !pending.includes(value.assignment.failedTaskId))) {
+  if (!indeterminate && value.assignment.failedTaskId !== undefined && (typeof value.assignment.failedTaskId !== "string" || !pending.includes(value.assignment.failedTaskId))) {
     throw new DeliveryPrepareError("INVALID_MANIFEST", "failedTaskId 必须是 pending task");
   }
   if (value.assignment.error !== undefined && (typeof value.assignment.error !== "string" || !value.assignment.error)) {
@@ -247,10 +253,10 @@ function validateDeliveryManifest(value: unknown, file: string): DeliveryManifes
   const startedAt = manifestTimestamp(value.startedAt, "startedAt");
   const updatedAt = manifestTimestamp(value.updatedAt, "updatedAt");
   const completedAt = value.completedAt === undefined ? undefined : manifestTimestamp(value.completedAt, "completedAt");
-  if (status === "complete" && (pending.length !== 0 || !completedAt || value.assignment.failedTaskId !== undefined || value.assignment.error !== undefined)) {
+  if (status === "complete" && (indeterminate || pending.length !== 0 || !completedAt || value.assignment.failedTaskId !== undefined || value.assignment.error !== undefined)) {
     throw new DeliveryPrepareError("INVALID_MANIFEST", "complete manifest 必须全部 assigned 且无失败证据");
   }
-  if (status === "preparing" && (completedAt !== undefined || value.assignment.failedTaskId !== undefined || value.assignment.error !== undefined)) throw new DeliveryPrepareError("INVALID_MANIFEST", "preparing manifest 不得有 completedAt/failed evidence");
+  if (status === "preparing" && (indeterminate || completedAt !== undefined || value.assignment.failedTaskId !== undefined || value.assignment.error !== undefined)) throw new DeliveryPrepareError("INVALID_MANIFEST", "preparing manifest 不得有 completedAt/failed evidence");
   if (status === "failed" && (typeof value.assignment.error !== "string" || !value.assignment.error || completedAt !== undefined)) {
     throw new DeliveryPrepareError("INVALID_MANIFEST", "failed manifest 必须有 error 且不得有 completedAt");
   }
@@ -262,7 +268,8 @@ function validateDeliveryManifest(value: unknown, file: string): DeliveryManifes
     tasks, baselineHead: value.baselineHead as string,
     assignment: { assignedTaskIds: [...assigned] as string[], pendingTaskIds: [...pending] as string[],
       ...(value.assignment.failedTaskId === undefined ? {} : { failedTaskId: value.assignment.failedTaskId as string }),
-      ...(value.assignment.error === undefined ? {} : { error: value.assignment.error as string }) },
+      ...(value.assignment.error === undefined ? {} : { error: value.assignment.error as string }),
+      ...(indeterminate ? { reconciliation: "indeterminate" as const } : {}) },
     startedAt, updatedAt, ...(completedAt === undefined ? {} : { completedAt }),
   };
 }
@@ -309,7 +316,7 @@ function immutableIdentity(manifest: DeliveryManifest): Record<string, unknown> 
     branch: manifest.branch, worktreePath: manifest.worktreePath, runtimeRoot: manifest.runtimeRoot,
     manifestPath: manifest.manifestPath, prdPath: manifest.prdPath, prdSha256: manifest.prdSha256,
     splitManifestPath: manifest.splitManifestPath, splitSha256: manifest.splitSha256,
-    tasks: manifest.tasks, baselineHead: manifest.baselineHead,
+    tasks: manifest.tasks, baselineHead: manifest.baselineHead, startedAt: manifest.startedAt,
   };
 }
 
@@ -383,17 +390,6 @@ export function prepareDelivery(args: {
   if (invocationRoot !== repositoryRoot || fs.realpathSync(invocationRoot) !== invocationRoot) {
     throw new DeliveryPrepareError("NONCANONICAL_REPO", "必须从 canonical main repo 根目录 prepare");
   }
-  const states = deps.states(repositoryRoot).filter((state) => state.epicId === args.epicId && path.resolve(state.repo) === repositoryRoot);
-  if (states.length !== 1) throw new DeliveryPrepareError("STATE_AMBIGUOUS", `epic ${args.epicId} 必须唯一定位 workflow state，实际 ${states.length}`);
-  const workflow = states[0];
-  canonicalExisting(reqPath(workflow, "state.json"), "workflow state");
-  const prdPath = canonicalExisting(reqPath(workflow, "prd.md"), "canonical PRD");
-  const splitPath = canonicalExisting(reqPath(workflow, "results", "split.json"), "split manifest");
-  const prdHash = deps.sha256(prdPath);
-  if (!prdHash) throw new DeliveryPrepareError("INVALID_PRD", "无法计算 canonical PRD hash");
-  const split = validateSplit(readJson(splitPath, deps), splitPath, prdPath, prdHash, deps);
-  const baseline = deps.head(repositoryRoot);
-  if (!baseline || !/^[0-9a-f]{40}$/.test(baseline)) throw new DeliveryPrepareError("GIT_ERROR", "无法读取 canonical main repo full HEAD");
   const runtimeCandidate = path.resolve(path.join(layout.worktreeBase, ".pi-workflow-runtime", layout.epicId));
   const runtimeRelative = path.relative(repositoryRoot, runtimeCandidate);
   if (runtimeRelative === "" || (!runtimeRelative.startsWith("..") && !path.isAbsolute(runtimeRelative))) {
@@ -405,82 +401,112 @@ export function prepareDelivery(args: {
     throw new DeliveryPrepareError("SYMLINK_RUNTIME", "deterministic worktree path 不得是 symlink");
   }
   const manifestPath = path.join(runtimeRoot, "delivery.json");
-  const expected: DeliveryManifest = {
-    schemaVersion: DELIVERY_MANIFEST_SCHEMA_VERSION, status: "preparing", repositoryRoot, epicId: args.epicId,
-    branch: layout.branch, worktreePath: path.resolve(layout.worktreePath), runtimeRoot: path.resolve(runtimeRoot), manifestPath,
-    prdPath, prdSha256: prdHash, splitManifestPath: splitPath, splitSha256: split.hash, tasks: split.tasks,
-    baselineHead: baseline,
-    assignment: { assignedTaskIds: [], pendingTaskIds: split.tasks.map((task) => task.id) },
-    startedAt: deps.now(), updatedAt: deps.now(),
-  };
-  const initial = readDeliveryManifest(manifestPath);
-  if (initial) {
-    assertIdentity(initial, expected);
-    expected.startedAt = initial.startedAt;
-  }
-  const expectedIds = split.tasks.map((task) => task.id);
-
-  const readAndValidateChildren = (): BdIssue[] => {
-    const taskIssues = deps.children(repositoryRoot, args.epicId).filter((issue) => issue.issue_type === "task");
-    const actualIds = taskIssues.map((task) => task.id);
-    if (new Set(actualIds).size !== actualIds.length || actualIds.length !== expectedIds.length || !expectedIds.every((id) => actualIds.includes(id))) {
-      throw new DeliveryPrepareError("TASK_GRAPH_DRIFT", `Beads task set 与 split manifest 不一致: expected=${expectedIds.join(",")}, actual=${actualIds.join(",")}`);
-    }
-    const invalid = taskIssues.filter((task) => task.status !== "open" || (!!task.assignee?.trim() && task.assignee.trim() !== DELIVERY_ASSIGNEE));
-    if (invalid.length) throw new DeliveryPrepareError("TASK_STATE_INVALID", `task 必须全部 open 且 unassigned 或 ${DELIVERY_ASSIGNEE}:${invalid.map((task) => `${task.id}=${task.status}/${task.assignee ?? ""}`).join(",")}`);
-    return taskIssues;
-  };
 
   return withLock(runtimeRoot, () => {
-    const inside = readDeliveryManifest(manifestPath);
-    if (inside) assertIdentity(inside, expected);
+    // Every mutable delivery identity is sampled only after this invocation owns
+    // the lock. This prevents a contender from carrying a pre-lock snapshot
+    // across another invocation's delivery.
+    const sampleExpected = (startedAt?: string): { expected: DeliveryManifest; existing?: DeliveryManifest } => {
+      const states = deps.states(repositoryRoot).filter((state) => state.epicId === args.epicId && path.resolve(state.repo) === repositoryRoot);
+      if (states.length !== 1) throw new DeliveryPrepareError("STATE_AMBIGUOUS", `epic ${args.epicId} 必须唯一定位 workflow state，实际 ${states.length}`);
+      const workflow = states[0];
+      canonicalExisting(reqPath(workflow, "state.json"), "workflow state");
+      const prdPath = canonicalExisting(reqPath(workflow, "prd.md"), "canonical PRD");
+      const splitPath = canonicalExisting(reqPath(workflow, "results", "split.json"), "split manifest");
+      const prdHash = deps.sha256(prdPath);
+      if (!prdHash) throw new DeliveryPrepareError("INVALID_PRD", "无法计算 canonical PRD hash");
+      const split = validateSplit(readJson(splitPath, deps), splitPath, prdPath, prdHash, deps);
+      const baseline = deps.head(repositoryRoot);
+      if (!baseline || !/^[0-9a-f]{40}$/.test(baseline)) throw new DeliveryPrepareError("GIT_ERROR", "无法读取 canonical main repo full HEAD");
+      const existing = readDeliveryManifest(manifestPath);
+      const expected: DeliveryManifest = {
+        schemaVersion: DELIVERY_MANIFEST_SCHEMA_VERSION, status: "preparing", repositoryRoot, epicId: args.epicId,
+        branch: layout.branch, worktreePath: path.resolve(layout.worktreePath), runtimeRoot: path.resolve(runtimeRoot), manifestPath,
+        prdPath, prdSha256: prdHash, splitManifestPath: splitPath, splitSha256: split.hash, tasks: split.tasks,
+        baselineHead: baseline,
+        assignment: { assignedTaskIds: [], pendingTaskIds: split.tasks.map((task) => task.id) },
+        startedAt: startedAt ?? existing?.startedAt ?? deps.now(), updatedAt: deps.now(),
+      };
+      if (existing) assertIdentity(existing, expected);
+      return { expected, existing };
+    };
+
+    const first = sampleExpected();
+    const expected = first.expected;
+    const inside = first.existing;
+    const expectedIds = expected.tasks.map((task) => task.id);
+    const readAndValidateChildren = (): BdIssue[] => {
+      const taskIssues = deps.children(repositoryRoot, args.epicId).filter((issue) => issue.issue_type === "task");
+      const actualIds = taskIssues.map((task) => task.id);
+      if (new Set(actualIds).size !== actualIds.length || actualIds.length !== expectedIds.length || !expectedIds.every((id) => actualIds.includes(id))) {
+        throw new DeliveryPrepareError("TASK_GRAPH_DRIFT", `Beads task set 与 split manifest 不一致: expected=${expectedIds.join(",")}, actual=${actualIds.join(",")}`);
+      }
+      const invalid = taskIssues.filter((task) => task.status !== "open" || (!!task.assignee?.trim() && task.assignee.trim() !== DELIVERY_ASSIGNEE));
+      if (invalid.length) throw new DeliveryPrepareError("TASK_STATE_INVALID", `task 必须全部 open 且 unassigned 或 ${DELIVERY_ASSIGNEE}:${invalid.map((task) => `${task.id}=${task.status}/${task.assignee ?? ""}`).join(",")}`);
+      return taskIssues;
+    };
+    const assignmentFrom = (taskIssues: BdIssue[]) => {
+      const assigned = new Set(expectedIds.filter((id) => taskIssues.find((task) => task.id === id)?.assignee?.trim() === DELIVERY_ASSIGNEE));
+      return {
+        assignedTaskIds: expectedIds.filter((id) => assigned.has(id)),
+        pendingTaskIds: expectedIds.filter((id) => !assigned.has(id)),
+      };
+    };
+    const revalidateIdentity = (requireManifest = true): void => {
+      const current = sampleExpected(expected.startedAt);
+      if (requireManifest && !current.existing) throw new DeliveryPrepareError("IDENTITY_DRIFT", "delivery manifest 在锁内消失，拒绝继续");
+      assertIdentity(current.expected, expected);
+      if (current.existing) assertIdentity(current.existing, expected);
+    };
+
     // Beads is the authority for assignment recovery. Read it only after this
     // invocation owns the lock, and never trust persisted assignment evidence.
     let taskIssues = readAndValidateChildren();
-    const assigned = new Set(expectedIds.filter((id) => taskIssues.find((task) => task.id === id)?.assignee?.trim() === DELIVERY_ASSIGNEE));
-    expected.assignment = {
-      assignedTaskIds: expectedIds.filter((id) => assigned.has(id)),
-      pendingTaskIds: expectedIds.filter((id) => !assigned.has(id)),
-    };
+    expected.assignment = assignmentFrom(taskIssues);
     if (inside?.status === "complete" && expected.assignment.pendingTaskIds.length === 0) {
-      return { kind: "complete", manifest: inside, reused: true };
+      revalidateIdentity();
+      expected.status = "complete";
+      expected.completedAt = inside.completedAt;
+      expected.assignment.error = undefined;
+      expected.assignment.failedTaskId = undefined;
+      expected.assignment.reconciliation = undefined;
+      return { kind: "complete", manifest: expected, reused: true };
     }
     expected.status = "preparing";
     expected.completedAt = undefined;
+    expected.assignment.reconciliation = undefined;
     expected.updatedAt = deps.now();
+    // Validate the post-Beads snapshot before the first manifest write too: a
+    // contender may have changed identity while this invocation was entering.
+    revalidateIdentity(false);
     persist(expected);
+    let activeTaskId: string | undefined;
     try {
-      for (const task of taskIssues.filter((candidate) => !assigned.has(candidate.id))) {
-        try {
-          deps.assign(repositoryRoot, task.id, DELIVERY_ASSIGNEE);
-        } catch (error) {
-          // An assigner may have applied the mutation before reporting an error;
-          // re-read canonical Beads so the manifest records observable reality.
-          taskIssues = readAndValidateChildren();
-          const currentAssigned = new Set(expectedIds.filter((id) => taskIssues.find((candidate) => candidate.id === id)?.assignee?.trim() === DELIVERY_ASSIGNEE));
-          expected.status = "failed";
-          expected.assignment = {
-            assignedTaskIds: expectedIds.filter((id) => currentAssigned.has(id)),
-            pendingTaskIds: expectedIds.filter((id) => !currentAssigned.has(id)),
-            ...(expectedIds.includes(task.id) && !currentAssigned.has(task.id) ? { failedTaskId: task.id } : {}),
-            error: (error as Error).message,
-          };
-          expected.updatedAt = deps.now();
-          persist(expected);
-          return { kind: "failed", manifest: expected, reused: false, error: expected.assignment.error };
-        }
-        assigned.add(task.id);
-        expected.assignment.assignedTaskIds = expectedIds.filter((id) => assigned.has(id));
-        expected.assignment.pendingTaskIds = expectedIds.filter((id) => !assigned.has(id));
+      const pending = taskIssues.filter((candidate) => !expected.assignment.assignedTaskIds.includes(candidate.id));
+      if (pending.length > 0) {
+        // This is deliberately the last check before the first Beads mutation.
+        revalidateIdentity();
+      }
+      for (const task of pending) {
+        // Identity may change between task assignments even while this process
+        // owns delivery.lock (the lock serializes prepare, not external Git or
+        // PRD edits). Never start or checkpoint another mutation from a stale
+        // PRD/split/HEAD snapshot.
+        revalidateIdentity();
+        activeTaskId = task.id;
+        deps.assign(repositoryRoot, task.id, DELIVERY_ASSIGNEE);
+        activeTaskId = undefined;
+        taskIssues = readAndValidateChildren();
+        expected.assignment = assignmentFrom(taskIssues);
+        revalidateIdentity();
         expected.updatedAt = deps.now();
         persist(expected);
       }
       // Do not report complete based on assign() returning: verify canonical
-      // Beads assignees after all writes while the lock is still held.
+      // Beads and immutable identity while the lock is still held.
       taskIssues = readAndValidateChildren();
-      const finalAssigned = new Set(expectedIds.filter((id) => taskIssues.find((task) => task.id === id)?.assignee?.trim() === DELIVERY_ASSIGNEE));
-      expected.assignment.assignedTaskIds = expectedIds.filter((id) => finalAssigned.has(id));
-      expected.assignment.pendingTaskIds = expectedIds.filter((id) => !finalAssigned.has(id));
+      revalidateIdentity();
+      expected.assignment = assignmentFrom(taskIssues);
       if (expected.assignment.pendingTaskIds.length !== 0) {
         expected.status = "failed";
         expected.assignment.error = "assignment did not persist in canonical Beads";
@@ -491,11 +517,34 @@ export function prepareDelivery(args: {
       expected.status = "complete";
       expected.assignment.failedTaskId = undefined;
       expected.assignment.error = undefined;
+      expected.assignment.reconciliation = undefined;
       expected.updatedAt = deps.now(); expected.completedAt = expected.updatedAt; persist(expected);
       return { kind: "complete", manifest: expected, reused: !!inside };
     } catch (error) {
-      expected.status = "failed"; expected.assignment.error = (error as Error).message;
-      expected.updatedAt = deps.now(); persist(expected);
+      // An assigner may have applied a mutation before reporting an error. Every
+      // failure path must reconcile canonical Beads; if that read is unavailable,
+      // never persist a locally predicted assignment partition.
+      let reconciliationError: unknown;
+      try {
+        taskIssues = readAndValidateChildren();
+        expected.assignment = {
+          ...assignmentFrom(taskIssues),
+          ...(activeTaskId && !assignmentFrom(taskIssues).assignedTaskIds.includes(activeTaskId) ? { failedTaskId: activeTaskId } : {}),
+          error: (error as Error).message,
+        };
+      } catch (readError) {
+        expected.assignment = {
+          assignedTaskIds: [], pendingTaskIds: [],
+          error: `${(error as Error).message}; canonical Beads reconciliation unavailable: ${(readError as Error).message}`,
+          reconciliation: "indeterminate",
+        };
+      }
+      // Identity drift must not be hidden by a failure manifest carrying stale
+      // PRD/split/HEAD fields. Revalidate before writing evidence.
+      revalidateIdentity();
+      expected.status = "failed";
+      expected.updatedAt = deps.now();
+      persist(expected);
       return { kind: "failed", manifest: expected, reused: false, error: expected.assignment.error };
     }
   });
