@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { createHash as cryptoCreateHash } from "node:crypto";
 import { prepareDelivery, type DeliveryPrepareDeps } from "../extensions/workflow/delivery.ts";
+import { cmdPrepare } from "../extensions/workflow/commands/prepare.ts";
 import type { WorkflowState } from "../extensions/lib.ts";
 import type { BdIssue } from "../extensions/bd.ts";
 
@@ -40,6 +41,21 @@ function fixture() {
   return { root, runtime, workflow, issues, deps };
 }
 
+function cleanup(f: ReturnType<typeof fixture>): void {
+  fs.rmSync(f.root, { recursive: true, force: true });
+  fs.rmSync(f.runtime, { recursive: true, force: true });
+}
+test("cmdPrepare reports partial assignment as an error instead of success", () => {
+  const notifications: Array<{ message: string; level: string }> = [];
+  const manifest = { epicId: "epic-1", manifestPath: "/tmp/delivery.json", baselineHead: "0".repeat(40), tasks: [{ id: "task-1" }], assignment: { assignedTaskIds: [], pendingTaskIds: ["task-1"] } };
+  const result = cmdPrepare({ cwd: "/canonical", ui: { notify: (message: string, level: string) => notifications.push({ message, level }) } } as any, "epic-1", {
+    prepare: () => ({ kind: "failed", manifest, reused: false, error: "assignment failed" } as any),
+  });
+  assert.deepEqual(result, []);
+  assert.equal(notifications.length, 1); assert.equal(notifications[0].level, "error");
+  assert.match(notifications[0].message, /assignment failed|pending/); assert.doesNotMatch(notifications[0].message, /✓/);
+});
+
 test("prepare creates an external manifest and idempotently reuses it", () => {
   const f = fixture();
   try {
@@ -47,19 +63,20 @@ test("prepare creates an external manifest and idempotently reuses it", () => {
     assert.equal(first.kind, "complete"); assert.equal(first.reused, false); assert.deepEqual(first.manifest.assignment.pendingTaskIds, []);
     const second = prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps });
     assert.equal(second.kind, "complete"); assert.equal(second.reused, true);
-    assert.ok(second.manifest.manifestPath.startsWith(f.runtime)); assert.equal(fs.existsSync(f.runtime + "/epic-1"), false);
-  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+    assert.ok(second.manifest.manifestPath.startsWith(f.runtime)); assert.equal(fs.existsSync(second.manifest.manifestPath), true);
+  } finally { cleanup(f); }
 });
 
 test("prepare preserves partial assignment evidence and recovers same identity", () => {
   const f = fixture(); let calls = 0;
-  f.deps.assign = (_repo, id) => { calls++; f.issues.find((i) => i.id === id)!.assignee = "pi-workflow.dev"; if (calls === 2) throw new Error("injected assignment failure"); };
-  const failed = prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps });
-  assert.equal(failed.kind, "failed"); assert.deepEqual(failed.manifest.assignment.assignedTaskIds, ["task-1"]);
-  f.deps.assign = (_repo, id) => { f.issues.find((i) => i.id === id)!.assignee = "pi-workflow.dev"; };
-  const recovered = prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps });
-  assert.equal(recovered.kind, "complete"); assert.deepEqual(recovered.manifest.assignment.assignedTaskIds, ["task-1", "task-2"]);
-  fs.rmSync(f.root, { recursive: true, force: true });
+  try {
+    f.deps.assign = (_repo, id) => { calls++; f.issues.find((i) => i.id === id)!.assignee = "pi-workflow.dev"; if (calls === 2) throw new Error("injected assignment failure"); };
+    const failed = prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps });
+    assert.equal(failed.kind, "failed"); assert.deepEqual(failed.manifest.assignment.assignedTaskIds, ["task-1", "task-2"]);
+    f.deps.assign = (_repo, id) => { f.issues.find((i) => i.id === id)!.assignee = "pi-workflow.dev"; };
+    const recovered = prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps });
+    assert.equal(recovered.kind, "complete"); assert.deepEqual(recovered.manifest.assignment.assignedTaskIds, ["task-1", "task-2"]);
+  } finally { cleanup(f); }
 });
 
 test("complete manifest rejects identity drift instead of overwriting", () => {
@@ -68,7 +85,7 @@ test("complete manifest rejects identity drift instead of overwriting", () => {
     prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps });
     f.deps.head = () => "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
     assert.throws(() => prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps }), /identity drift|GIT_ERROR/);
-  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  } finally { cleanup(f); }
 });
 
 test("symlinked canonical PRD is rejected before assignment", () => {
@@ -78,5 +95,88 @@ test("symlinked canonical PRD is rejected before assignment", () => {
     fs.rmSync(prd); fs.symlinkSync(path.join(f.root, "outside.md"), prd); fs.writeFileSync(path.join(f.root, "outside.md"), "# outside\n");
     assert.throws(() => prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps }), /symlink|canonical PRD/);
     assert.equal(f.issues.every((task) => !task.assignee), true);
-  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  } finally { cleanup(f); }
+});
+
+test("held delivery lock remains owned by the original holder", () => {
+  const f = fixture();
+  try {
+    const runtimeRoot = path.join(f.runtime, ".pi-workflow-runtime", "epic-1");
+    fs.mkdirSync(runtimeRoot, { recursive: true });
+    const lock = path.join(runtimeRoot, "delivery.lock"); fs.writeFileSync(lock, "holder\n");
+    assert.throws(() => prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps }), (error: unknown) => (error as { code?: string }).code === "LOCKED");
+    assert.equal(fs.readFileSync(lock, "utf8"), "holder\n");
+  } finally { cleanup(f); }
+});
+
+test("malformed manifest and invalid assignment partition fail before Beads mutation", () => {
+  const f = fixture();
+  try {
+    const runtimeRoot = path.join(f.runtime, ".pi-workflow-runtime", "epic-1"); fs.mkdirSync(runtimeRoot, { recursive: true });
+    const manifest = path.join(runtimeRoot, "delivery.json");
+    fs.writeFileSync(manifest, JSON.stringify({ schemaVersion: 1, status: "complete", assignment: { assignedTaskIds: ["task-1"], pendingTaskIds: ["task-1"] } }));
+    assert.throws(() => prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps }), (error: unknown) => (error as { code?: string }).code === "INVALID_MANIFEST");
+    assert.equal(f.issues.every((task) => !task.assignee), true);
+  } finally { cleanup(f); }
+});
+
+for (const [label, mutate] of [
+  ["foreign", (f: ReturnType<typeof fixture>) => { f.issues[0].assignee = "other-agent"; }],
+  ["reviewer", (f: ReturnType<typeof fixture>) => { f.issues[0].assignee = "pi-workflow.reviewer"; }],
+  ["in_progress", (f: ReturnType<typeof fixture>) => { f.issues[0].status = "in_progress"; }],
+  ["closed", (f: ReturnType<typeof fixture>) => { f.issues[0].status = "closed"; }],
+] as const) {
+  test(`rejects ${label} task state before assignment`, () => {
+    const f = fixture();
+    try { mutate(f); assert.throws(() => prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps }), (error: unknown) => (error as { code?: string }).code === "TASK_STATE_INVALID"); assert.equal(f.issues[1].assignee, null); }
+    finally { cleanup(f); }
+  });
+}
+
+test("missing and extra Beads children fail closed", () => {
+  for (const change of ["missing", "extra"]) {
+    const f = fixture();
+    try {
+      if (change === "missing") f.issues.pop();
+      else f.issues.push({ id: "task-3", title: "extra", issue_type: "task", status: "open", assignee: null } as BdIssue);
+      assert.throws(() => prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps }), (error: unknown) => (error as { code?: string }).code === "TASK_GRAPH_DRIFT");
+      assert.equal(f.issues.every((task) => !task.assignee), true);
+    } finally { cleanup(f); }
+  }
+});
+
+test("runtime and manifest symlinks are rejected", () => {
+  const f = fixture();
+  let target: string | undefined;
+  try {
+    target = fs.mkdtempSync(path.join(os.tmpdir(), "wf-runtime-target-"));
+    fs.symlinkSync(target, f.runtime);
+    assert.throws(() => prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps }), (error: unknown) => (error as { code?: string }).code === "SYMLINK_RUNTIME");
+    fs.rmSync(f.runtime, { recursive: true, force: true }); fs.rmSync(target, { recursive: true, force: true }); target = undefined;
+    const first = prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps });
+    const manifest = first.manifest.manifestPath; const outside = path.join(f.runtime, "outside.json");
+    fs.writeFileSync(outside, fs.readFileSync(manifest)); fs.rmSync(manifest); fs.symlinkSync(outside, manifest);
+    assert.throws(() => prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps }), (error: unknown) => (error as { code?: string }).code === "SYMLINK_RUNTIME");
+  } finally { if (target) fs.rmSync(target, { recursive: true, force: true }); cleanup(f); }
+});
+
+test("complete replay recovers assignment drift from canonical Beads", () => {
+  const f = fixture();
+  try {
+    const first = prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps });
+    f.issues[1].assignee = null;
+    let calls = 0; f.deps.assign = (_repo, id) => { calls++; f.issues.find((i) => i.id === id)!.assignee = "pi-workflow.dev"; };
+    const replay = prepareDelivery({ repository: f.root, epicId: "epic-1", deps: f.deps });
+    assert.equal(replay.kind, "complete"); assert.equal(calls, 1); assert.equal(f.issues[1].assignee, "pi-workflow.dev"); assert.equal(first.manifest.status, "complete");
+  } finally { cleanup(f); }
+});
+
+test("invocation from a linked/symlinked path is rejected", () => {
+  const f = fixture();
+  let linked: string | undefined;
+  try {
+    linked = path.join(path.dirname(f.root), `${path.basename(f.root)}-linked`); fs.symlinkSync(f.root, linked);
+    assert.throws(() => prepareDelivery({ repository: linked, epicId: "epic-1", deps: f.deps }), (error: unknown) => (error as { code?: string }).code === "NONCANONICAL_REPO");
+    assert.equal(f.issues.every((task) => !task.assignee), true);
+  } finally { if (linked) fs.rmSync(linked, { force: true }); cleanup(f); }
 });

@@ -15,6 +15,11 @@ export function cmdPrepare(ctx: ExtensionCommandContext, args: string, overrides
   try {
     const result = prepare(ctx.cwd, epicIds[0]);
     const m = result.manifest;
+    if (result.kind === "failed") {
+      ctx.ui.notify(`✗ ${epicIds[0]} prepare 部分失败:${result.error ?? result.manifest.assignment.error ?? "unknown error"}\n` +
+        `  manifest:${m.manifestPath}\n  assigned:${m.assignment.assignedTaskIds.join(",") || "none"}\n  pending:${m.assignment.pendingTaskIds.join(",") || "none"}`, "error");
+      return [];
+    }
     ctx.ui.notify(`${result.reused ? "✓ 已复用" : "✓ 已准备"} delivery ${m.epicId}\n` +
       `  manifest:${m.manifestPath}\n  baseline:${m.baselineHead}\n` +
       `  tasks:${m.assignment.assignedTaskIds.length}/${m.tasks.length} assigned=${m.assignment.assignedTaskIds.join(",")}`, "info");

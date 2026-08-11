@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { listAllStates, sha256File } from "./runtime.ts";
 import { gitHead, reqPath, type WorkflowState } from "../lib.ts";
 import * as bd from "../bd.ts";
+import type { BdIssue } from "../bd.ts";
 import { resolveEpicWorktreeLayout, type EpicWorktreeLayout, type EpicWorktreeOptions } from "./epic-worktrees.ts";
 
 export const DELIVERY_MANIFEST_SCHEMA_VERSION = 1 as const;
@@ -161,8 +162,109 @@ export function readDeliveryManifest(file: string): DeliveryManifest | undefined
   if (stat.isSymbolicLink() || !stat.isFile() || fs.realpathSync(file) !== path.resolve(file)) {
     throw new DeliveryPrepareError("SYMLINK_RUNTIME", `delivery manifest 不是 canonical regular file:${file}`);
   }
-  try { return JSON.parse(fs.readFileSync(file, "utf8")) as DeliveryManifest; }
-  catch (error) { throw new DeliveryPrepareError("INVALID_MANIFEST", `delivery manifest 无法解析:${(error as Error).message}`); }
+  try {
+    const value: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+    return validateDeliveryManifest(value, file);
+  } catch (error) {
+    if (error instanceof DeliveryPrepareError) throw error;
+    throw new DeliveryPrepareError("INVALID_MANIFEST", `delivery manifest 无法解析:${(error as Error).message}`);
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function manifestTimestamp(value: unknown, label: string): string {
+  if (typeof value !== "string" || !value || Number.isNaN(Date.parse(value))) {
+    throw new DeliveryPrepareError("INVALID_MANIFEST", `${label} 必须是有效 timestamp`);
+  }
+  return value;
+}
+
+function manifestString(value: unknown, label: string): string {
+  if (typeof value !== "string" || !value) throw new DeliveryPrepareError("INVALID_MANIFEST", `${label} 必须是非空 string`);
+  return value;
+}
+
+function validateDeliveryManifest(value: unknown, file: string): DeliveryManifest {
+  if (!isRecord(value)) throw new DeliveryPrepareError("INVALID_MANIFEST", "delivery manifest 必须是 object");
+  const allowedManifestKeys = new Set(["schemaVersion", "status", "repositoryRoot", "epicId", "branch", "worktreePath", "runtimeRoot", "manifestPath", "prdPath", "prdSha256", "splitManifestPath", "splitSha256", "tasks", "baselineHead", "assignment", "startedAt", "updatedAt", "completedAt"]);
+  if ([...Object.keys(value)].some((key) => !allowedManifestKeys.has(key))) throw new DeliveryPrepareError("INVALID_MANIFEST", "manifest 包含未知字段");
+  if (value.schemaVersion !== DELIVERY_MANIFEST_SCHEMA_VERSION ||
+      !["preparing", "failed", "complete"].includes(value.status as string)) {
+    throw new DeliveryPrepareError("INVALID_MANIFEST", "delivery manifest schemaVersion/status 无效");
+  }
+  const status = value.status as DeliveryStatus;
+  const fields = ["repositoryRoot", "epicId", "branch", "worktreePath", "runtimeRoot", "manifestPath", "prdPath", "prdSha256", "splitManifestPath", "splitSha256", "baselineHead"] as const;
+  for (const field of fields) manifestString(value[field], `manifest.${field}`);
+  if (value.manifestPath !== path.resolve(file)) throw new DeliveryPrepareError("INVALID_MANIFEST", "manifestPath 必须指向当前 manifest 文件");
+  if (!/^[0-9a-f]{40}$/.test(value.baselineHead as string) || !/^[0-9a-f]{64}$/.test(value.prdSha256 as string) || !/^[0-9a-f]{64}$/.test(value.splitSha256 as string)) {
+    throw new DeliveryPrepareError("INVALID_MANIFEST", "manifest hash/head 格式无效");
+  }
+  if (!Array.isArray(value.tasks) || value.tasks.length === 0) throw new DeliveryPrepareError("INVALID_MANIFEST", "manifest.tasks 必须非空数组");
+  const taskIds = new Set<string>();
+  const logicalIds = new Set<string>();
+  const tasks: DeliveryTask[] = [];
+  for (const item of value.tasks) {
+    if (!isRecord(item)) throw new DeliveryPrepareError("INVALID_MANIFEST", "manifest task shape 无效");
+    const taskKeys = new Set(["id", "logicalId", "title", "depends_on"]);
+    if ([...Object.keys(item)].some((key) => !taskKeys.has(key))) throw new DeliveryPrepareError("INVALID_MANIFEST", "manifest task 包含未知字段");
+    if (typeof item.id !== "string" || !item.id || typeof item.logicalId !== "string" || !item.logicalId ||
+        typeof item.title !== "string" || !item.title || !Array.isArray(item.depends_on) || !item.depends_on.every((dep) => typeof dep === "string" && dep.length > 0)) {
+      throw new DeliveryPrepareError("INVALID_MANIFEST", "manifest task shape 无效");
+    }
+    if (taskIds.has(item.id) || logicalIds.has(item.logicalId)) throw new DeliveryPrepareError("INVALID_MANIFEST", `manifest task id/logicalId 重复:${item.id}`);
+    if (new Set(item.depends_on).size !== item.depends_on.length) throw new DeliveryPrepareError("INVALID_MANIFEST", `manifest task dependency 重复:${item.id}`);
+    taskIds.add(item.id); logicalIds.add(item.logicalId);
+    tasks.push({ id: item.id, logicalId: item.logicalId, title: item.title, depends_on: [...item.depends_on] as string[] });
+  }
+  for (const [index, task] of tasks.entries()) {
+    for (const dep of task.depends_on) {
+      if (!logicalIds.has(dep) || tasks.findIndex((candidate) => candidate.logicalId === dep) >= index) {
+        throw new DeliveryPrepareError("INVALID_MANIFEST", `manifest dependency 无效:${task.logicalId}->${dep}`);
+      }
+    }
+  }
+  const assignmentKeys = new Set(["assignedTaskIds", "pendingTaskIds", "failedTaskId", "error"]);
+  if (!isRecord(value.assignment) || [...Object.keys(value.assignment)].some((key) => !assignmentKeys.has(key)) || !Array.isArray(value.assignment.assignedTaskIds) || !Array.isArray(value.assignment.pendingTaskIds)) {
+    throw new DeliveryPrepareError("INVALID_MANIFEST", "manifest.assignment shape 无效");
+  }
+  const assigned = value.assignment.assignedTaskIds;
+  const pending = value.assignment.pendingTaskIds;
+  if (![...assigned, ...pending].every((id) => typeof id === "string" && taskIds.has(id))) {
+    throw new DeliveryPrepareError("INVALID_MANIFEST", "assignment 含未知 task id");
+  }
+  if (new Set(assigned).size !== assigned.length || new Set(pending).size !== pending.length || assigned.some((id) => pending.includes(id)) || new Set([...assigned, ...pending]).size !== taskIds.size) {
+    throw new DeliveryPrepareError("INVALID_MANIFEST", "assignment 必须是不重叠且完整的 task partition");
+  }
+  if (value.assignment.failedTaskId !== undefined && (typeof value.assignment.failedTaskId !== "string" || !pending.includes(value.assignment.failedTaskId))) {
+    throw new DeliveryPrepareError("INVALID_MANIFEST", "failedTaskId 必须是 pending task");
+  }
+  if (value.assignment.error !== undefined && (typeof value.assignment.error !== "string" || !value.assignment.error)) {
+    throw new DeliveryPrepareError("INVALID_MANIFEST", "assignment.error 必须是非空 string");
+  }
+  const startedAt = manifestTimestamp(value.startedAt, "startedAt");
+  const updatedAt = manifestTimestamp(value.updatedAt, "updatedAt");
+  const completedAt = value.completedAt === undefined ? undefined : manifestTimestamp(value.completedAt, "completedAt");
+  if (status === "complete" && (pending.length !== 0 || !completedAt || value.assignment.failedTaskId !== undefined || value.assignment.error !== undefined)) {
+    throw new DeliveryPrepareError("INVALID_MANIFEST", "complete manifest 必须全部 assigned 且无失败证据");
+  }
+  if (status === "preparing" && (completedAt !== undefined || value.assignment.failedTaskId !== undefined || value.assignment.error !== undefined)) throw new DeliveryPrepareError("INVALID_MANIFEST", "preparing manifest 不得有 completedAt/failed evidence");
+  if (status === "failed" && (typeof value.assignment.error !== "string" || !value.assignment.error || completedAt !== undefined)) {
+    throw new DeliveryPrepareError("INVALID_MANIFEST", "failed manifest 必须有 error 且不得有 completedAt");
+  }
+  return {
+    schemaVersion: DELIVERY_MANIFEST_SCHEMA_VERSION, status, repositoryRoot: value.repositoryRoot as string,
+    epicId: value.epicId as string, branch: value.branch as string, worktreePath: value.worktreePath as string,
+    runtimeRoot: value.runtimeRoot as string, manifestPath: value.manifestPath as string, prdPath: value.prdPath as string,
+    prdSha256: value.prdSha256 as string, splitManifestPath: value.splitManifestPath as string, splitSha256: value.splitSha256 as string,
+    tasks, baselineHead: value.baselineHead as string,
+    assignment: { assignedTaskIds: [...assigned] as string[], pendingTaskIds: [...pending] as string[],
+      ...(value.assignment.failedTaskId === undefined ? {} : { failedTaskId: value.assignment.failedTaskId as string }),
+      ...(value.assignment.error === undefined ? {} : { error: value.assignment.error as string }) },
+    startedAt, updatedAt, ...(completedAt === undefined ? {} : { completedAt }),
+  };
 }
 
 function sameStringArray(a: unknown, b: string[]): boolean {
@@ -245,8 +347,10 @@ function writeAtomic(file: string, contents: string): void {
 function withLock<T>(runtimeRoot: string, fn: () => T): T {
   const lock = path.join(runtimeRoot, "delivery.lock");
   let fd: number | undefined;
+  let acquired = false;
   try {
     fd = fs.openSync(lock, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
+    acquired = true;
     fs.writeFileSync(fd, `${process.pid}\n`); fs.fsyncSync(fd);
     return fn();
   } catch (error) {
@@ -254,7 +358,10 @@ function withLock<T>(runtimeRoot: string, fn: () => T): T {
     throw error;
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
-    try { fs.rmSync(lock, { force: true }); } catch { /* preserve operation result */ }
+    // A contender that failed O_EXCL must never remove the owner's lock.
+    if (acquired) {
+      try { fs.rmSync(lock, { force: true }); } catch { /* preserve operation result */ }
+    }
   }
 }
 
@@ -272,6 +379,10 @@ export function prepareDelivery(args: {
   const layout = deps.resolveLayout(args.repository, args.epicId, args.worktreeOptions);
   const repositoryRoot = fs.realpathSync(layout.repositoryRoot);
   if (repositoryRoot !== path.resolve(layout.repositoryRoot)) throw new DeliveryPrepareError("NONCANONICAL_REPO", "必须从 canonical main repo prepare");
+  const invocationRoot = path.resolve(args.repository);
+  if (invocationRoot !== repositoryRoot || fs.realpathSync(invocationRoot) !== invocationRoot) {
+    throw new DeliveryPrepareError("NONCANONICAL_REPO", "必须从 canonical main repo 根目录 prepare");
+  }
   const states = deps.states(repositoryRoot).filter((state) => state.epicId === args.epicId && path.resolve(state.repo) === repositoryRoot);
   if (states.length !== 1) throw new DeliveryPrepareError("STATE_AMBIGUOUS", `epic ${args.epicId} 必须唯一定位 workflow state，实际 ${states.length}`);
   const workflow = states[0];
@@ -302,50 +413,93 @@ export function prepareDelivery(args: {
     assignment: { assignedTaskIds: [], pendingTaskIds: split.tasks.map((task) => task.id) },
     startedAt: deps.now(), updatedAt: deps.now(),
   };
-  const existing = readDeliveryManifest(manifestPath);
-  if (existing) {
-    assertIdentity(existing, expected);
-    expected.startedAt = existing.startedAt;
-    expected.assignment = { ...existing.assignment, assignedTaskIds: [...existing.assignment.assignedTaskIds], pendingTaskIds: [...existing.assignment.pendingTaskIds] };
+  const initial = readDeliveryManifest(manifestPath);
+  if (initial) {
+    assertIdentity(initial, expected);
+    expected.startedAt = initial.startedAt;
   }
-  const taskIssues = deps.children(repositoryRoot, args.epicId).filter((issue) => issue.issue_type === "task");
   const expectedIds = split.tasks.map((task) => task.id);
-  const actualIds = taskIssues.map((task) => task.id);
-  if (new Set(actualIds).size !== actualIds.length || actualIds.length !== expectedIds.length || !expectedIds.every((id) => actualIds.includes(id))) {
-    throw new DeliveryPrepareError("TASK_GRAPH_DRIFT", `Beads task set 与 split manifest 不一致: expected=${expectedIds.join(",")}, actual=${actualIds.join(",")}`);
-  }
-  const invalid = taskIssues.filter((task) => task.status !== "open" || (!!task.assignee?.trim() && task.assignee.trim() !== DELIVERY_ASSIGNEE));
-  if (invalid.length) throw new DeliveryPrepareError("TASK_STATE_INVALID", `task 必须全部 open 且 unassigned 或 ${DELIVERY_ASSIGNEE}:${invalid.map((task) => `${task.id}=${task.status}/${task.assignee ?? ""}`).join(",")}`);
-  const assigned = new Set<string>(expected.assignment.assignedTaskIds);
-  // Trust only current canonical Beads identity when recovering evidence.
-  for (const task of taskIssues) if (task.assignee?.trim() === DELIVERY_ASSIGNEE) assigned.add(task.id);
-  expected.assignment.assignedTaskIds = expectedIds.filter((id) => assigned.has(id));
-  expected.assignment.pendingTaskIds = expectedIds.filter((id) => !assigned.has(id));
-  if (existing?.status === "complete") return { kind: "complete", manifest: existing, reused: true };
-  expected.updatedAt = deps.now();
+
+  const readAndValidateChildren = (): BdIssue[] => {
+    const taskIssues = deps.children(repositoryRoot, args.epicId).filter((issue) => issue.issue_type === "task");
+    const actualIds = taskIssues.map((task) => task.id);
+    if (new Set(actualIds).size !== actualIds.length || actualIds.length !== expectedIds.length || !expectedIds.every((id) => actualIds.includes(id))) {
+      throw new DeliveryPrepareError("TASK_GRAPH_DRIFT", `Beads task set 与 split manifest 不一致: expected=${expectedIds.join(",")}, actual=${actualIds.join(",")}`);
+    }
+    const invalid = taskIssues.filter((task) => task.status !== "open" || (!!task.assignee?.trim() && task.assignee.trim() !== DELIVERY_ASSIGNEE));
+    if (invalid.length) throw new DeliveryPrepareError("TASK_STATE_INVALID", `task 必须全部 open 且 unassigned 或 ${DELIVERY_ASSIGNEE}:${invalid.map((task) => `${task.id}=${task.status}/${task.assignee ?? ""}`).join(",")}`);
+    return taskIssues;
+  };
+
   return withLock(runtimeRoot, () => {
     const inside = readDeliveryManifest(manifestPath);
     if (inside) assertIdentity(inside, expected);
+    // Beads is the authority for assignment recovery. Read it only after this
+    // invocation owns the lock, and never trust persisted assignment evidence.
+    let taskIssues = readAndValidateChildren();
+    const assigned = new Set(expectedIds.filter((id) => taskIssues.find((task) => task.id === id)?.assignee?.trim() === DELIVERY_ASSIGNEE));
+    expected.assignment = {
+      assignedTaskIds: expectedIds.filter((id) => assigned.has(id)),
+      pendingTaskIds: expectedIds.filter((id) => !assigned.has(id)),
+    };
+    if (inside?.status === "complete" && expected.assignment.pendingTaskIds.length === 0) {
+      return { kind: "complete", manifest: inside, reused: true };
+    }
+    expected.status = "preparing";
+    expected.completedAt = undefined;
+    expected.updatedAt = deps.now();
     persist(expected);
     try {
-      for (const task of taskIssues.filter((task) => !assigned.has(task.id))) {
-        try { deps.assign(repositoryRoot, task.id, DELIVERY_ASSIGNEE); }
-        catch (error) {
-          expected.status = "failed"; expected.assignment.failedTaskId = task.id; expected.assignment.error = (error as Error).message;
-          expected.assignment.pendingTaskIds = expectedIds.filter((id) => !assigned.has(id)); expected.updatedAt = deps.now(); persist(expected);
+      for (const task of taskIssues.filter((candidate) => !assigned.has(candidate.id))) {
+        try {
+          deps.assign(repositoryRoot, task.id, DELIVERY_ASSIGNEE);
+        } catch (error) {
+          // An assigner may have applied the mutation before reporting an error;
+          // re-read canonical Beads so the manifest records observable reality.
+          taskIssues = readAndValidateChildren();
+          const currentAssigned = new Set(expectedIds.filter((id) => taskIssues.find((candidate) => candidate.id === id)?.assignee?.trim() === DELIVERY_ASSIGNEE));
+          expected.status = "failed";
+          expected.assignment = {
+            assignedTaskIds: expectedIds.filter((id) => currentAssigned.has(id)),
+            pendingTaskIds: expectedIds.filter((id) => !currentAssigned.has(id)),
+            ...(expectedIds.includes(task.id) && !currentAssigned.has(task.id) ? { failedTaskId: task.id } : {}),
+            error: (error as Error).message,
+          };
+          expected.updatedAt = deps.now();
+          persist(expected);
           return { kind: "failed", manifest: expected, reused: false, error: expected.assignment.error };
         }
-        assigned.add(task.id); expected.assignment.assignedTaskIds = expectedIds.filter((id) => assigned.has(id));
+        assigned.add(task.id);
+        expected.assignment.assignedTaskIds = expectedIds.filter((id) => assigned.has(id));
         expected.assignment.pendingTaskIds = expectedIds.filter((id) => !assigned.has(id));
-        expected.assignment.failedTaskId = undefined; expected.assignment.error = undefined; expected.updatedAt = deps.now(); persist(expected);
+        expected.updatedAt = deps.now();
+        persist(expected);
       }
-      expected.status = "complete"; expected.updatedAt = deps.now(); expected.completedAt = expected.updatedAt; persist(expected);
-      return { kind: "complete", manifest: expected, reused: !!existing };
+      // Do not report complete based on assign() returning: verify canonical
+      // Beads assignees after all writes while the lock is still held.
+      taskIssues = readAndValidateChildren();
+      const finalAssigned = new Set(expectedIds.filter((id) => taskIssues.find((task) => task.id === id)?.assignee?.trim() === DELIVERY_ASSIGNEE));
+      expected.assignment.assignedTaskIds = expectedIds.filter((id) => finalAssigned.has(id));
+      expected.assignment.pendingTaskIds = expectedIds.filter((id) => !finalAssigned.has(id));
+      if (expected.assignment.pendingTaskIds.length !== 0) {
+        expected.status = "failed";
+        expected.assignment.error = "assignment did not persist in canonical Beads";
+        expected.updatedAt = deps.now();
+        persist(expected);
+        return { kind: "failed", manifest: expected, reused: false, error: expected.assignment.error };
+      }
+      expected.status = "complete";
+      expected.assignment.failedTaskId = undefined;
+      expected.assignment.error = undefined;
+      expected.updatedAt = deps.now(); expected.completedAt = expected.updatedAt; persist(expected);
+      return { kind: "complete", manifest: expected, reused: !!inside };
     } catch (error) {
-      expected.status = "failed"; expected.assignment.error = (error as Error).message; expected.updatedAt = deps.now(); persist(expected);
+      expected.status = "failed"; expected.assignment.error = (error as Error).message;
+      expected.updatedAt = deps.now(); persist(expected);
       return { kind: "failed", manifest: expected, reused: false, error: expected.assignment.error };
     }
   });
+
 }
 
 /** Compatibility alias used by focused fixtures and future runtime callers. */
