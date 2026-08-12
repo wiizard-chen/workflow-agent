@@ -427,7 +427,10 @@ export function validateSplitterLaunchEnvelope(input: Record<string, unknown>, e
   return undefined;
 }
 
-/** Validate the bundled splitter source and all ambient settings that could change its capabilities. */
+/**
+ * Validate the bundled splitter source and every mutable launch overlay that is
+ * not represented by pi-subagents' public base preflight contract.
+ */
 export function assertSplitterRuntimeBoundary(repo: string): void {
   const source = path.join(bundledAgentsDir(), "splitter.md");
   const canonicalSource = fs.realpathSync(source);
@@ -439,6 +442,18 @@ export function assertSplitterRuntimeBoundary(repo: string): void {
   const tools = (fm.tools ?? "").split(",").map((item) => item.trim()).filter(Boolean);
   if (JSON.stringify(tools) !== JSON.stringify(SPLITTER_EFFECTIVE_TOOLS)) throw new Error(`splitter effective tools 无效:${tools.join(",")}`);
   if (fm.extensions !== "[]") throw new Error("splitter 必须显式 extensions: [] 禁止继承 ambient extensions");
+
+  // The pinned foreground executor appends this project-local prompt overlay
+  // after public preflight. Task-02 therefore requires exact absence rather
+  // than pretending the base digest attests it.
+  const refinement = path.join(repo, ".pi-subagents", "refinements", "pi-workflow.splitter.md");
+  try {
+    fs.lstatSync(refinement);
+    throw new Error(`splitter 禁止 project-local refinement overlay:${refinement}`);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+
   assertWorkflowAgentsUnshadowed(repo);
   const projectSettings = nearestProjectSettings(repo);
   for (const settingsPath of [

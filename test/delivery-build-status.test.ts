@@ -106,6 +106,17 @@ test("manifest-bound build/status identity accepts matching canonical Git inputs
   finally { cleanup(f); }
 });
 
+test("legacy E40 on-disk split and delivery without parallel_safe normalize and bind compatibly", () => {
+  const f = fixture();
+  try {
+    assert.equal(Object.hasOwn(JSON.parse(fs.readFileSync(f.splitPath, "utf8")).created[0], "parallel_safe"), false);
+    assert.equal(Object.hasOwn(JSON.parse(fs.readFileSync(f.manifestPath, "utf8")).tasks[0], "parallel_safe"), false);
+    const loaded = readDeliveryManifest(f.manifestPath)!;
+    assert.equal(loaded.tasks[0].parallel_safe, false);
+    const inspection = validateDeliveryBinding({ manifest: loaded, layout: f.layout, repositoryRoot: f.repo, children: f.children, dependencyEdges: f.dependencyEdges, head: f.baselineHead });
+    assert.equal(inspection.totalTaskCount, 1); assert.equal(inspection.manifest.tasks[0].parallel_safe, false);
+  } finally { cleanup(f); }
+});
 test("manifest binding rejects main, PRD, split, task, dependency, branch, worktree, and baseline drift", () => {
   const cases = ["main", "prd", "split", "task", "dependency", "branch", "worktree", "baseline"] as const;
   for (const name of cases) {

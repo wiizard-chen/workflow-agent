@@ -4,11 +4,16 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import * as bd from "../../bd.ts";
-import { ensureEpicWorktree, ensureBoundEpicWorktree, createFreshEpicWorktree, listEpicWorktrees, resolveEpicWorktreeLayout, type EnsureEpicWorktreeResult } from "../epic-worktrees.ts";
+import { ensureEpicWorktree, ensureExactBaselineEpicWorktree, ensureBoundEpicWorktree, createFreshEpicWorktree, listEpicWorktrees, resolveEpicWorktreeLayout, type EnsureEpicWorktreeResult } from "../epic-worktrees.ts";
 import { paneRunBlocksClose, readPaneRunState, resolveCurrentEpicPane, withPaneLifecycleLease, type PaneRunState } from "../pane-execution.ts";
 import { loadProjectPanesApi } from "../project-pane-api.ts";
 import { readDeliveryManifest, readDeliveryManifestSnapshot, readDeliveryBinding, createDeliveryBinding, deliveryBindingPath, persistDeliveryBinding, validateDeliveryBinding, withDeliveryLifecycleLease, type DeliveryBindingInspection, type DeliveryBindingReceipt, type DeliveryManifest, type DeliveryManifestSnapshot } from "../delivery.ts";
-import { sha256File } from "../runtime.ts";
+import { sha256File, listAllStates } from "../runtime.ts";
+import { reqPath, type WorkflowState } from "../../lib.ts";
+import {
+  createAutopilotState, readAutopilotState, resolveAutopilotContext, writeAutopilotState,
+  type AutopilotContext, type AutopilotState,
+} from "../autopilot-state.ts";
 
 export const TESTED_PI_VERSION = "0.84.1";
 export const TESTED_HERDR_VERSION = "0.8.0";
@@ -34,6 +39,7 @@ export interface PaneCommandDeps {
   dependencyEdges(repo: string, issueIds: string[]): bd.DependencyEdge[];
   readyTasks(repo: string): bd.BdIssue[];
   ensureWorktree(repo: string, epicId: string): EnsureEpicWorktreeResult;
+  ensurePlanningWorktree?(repo: string, epicId: string, baselineHead: string): EnsureEpicWorktreeResult;
   bindFreshWorktree?(repo: string, epicId: string, baselineHead: string): EnsureEpicWorktreeResult;
   recreateBoundWorktree?(repo: string, epicId: string): EnsureEpicWorktreeResult;
   listWorktrees(repo: string): ReturnType<typeof listEpicWorktrees>;
@@ -53,6 +59,11 @@ export interface PaneCommandDeps {
   branchExists?(repo: string, branchRef: string): boolean;
   branchHead?(repo: string, branchRef: string): string | undefined;
   gitHead(repo: string): string | undefined;
+  workflowStates?(repo: string): WorkflowState[];
+  resolveAutopilot?(repo: string, epicId: string): AutopilotContext;
+  readAutopilot?(context: AutopilotContext): AutopilotState | undefined;
+  writeAutopilot?(context: AutopilotContext, state: AutopilotState): void;
+  sha256?(file: string): string | undefined;
 }
 
 export interface EpicPaneCommandResult {
@@ -90,6 +101,7 @@ const defaultDeps: PaneCommandDeps = {
   dependencyEdges: (repo, issueIds) => bd.dependencyEdges(repo, issueIds),
   readyTasks: (repo) => bd.readyTasks(repo),
   ensureWorktree: (repo, epicId) => ensureEpicWorktree(repo, epicId),
+  ensurePlanningWorktree: (repo, epicId, baselineHead) => ensureExactBaselineEpicWorktree(repo, epicId, baselineHead),
   bindFreshWorktree: (repo, epicId, baselineHead) => createFreshEpicWorktree(repo, epicId, baselineHead),
   recreateBoundWorktree: (repo, epicId) => ensureBoundEpicWorktree(repo, epicId),
   listWorktrees: (repo) => listEpicWorktrees(repo),
@@ -125,6 +137,11 @@ const defaultDeps: PaneCommandDeps = {
     const result = spawnSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     return result.status === 0 ? (result.stdout ?? "").trim() : undefined;
   },
+  workflowStates: (repo) => listAllStates(repo),
+  resolveAutopilot: (repo, epicId) => resolveAutopilotContext(repo, epicId),
+  readAutopilot: (context) => readAutopilotState(context),
+  writeAutopilot: (context, state) => writeAutopilotState(context, state),
+  sha256: (file) => sha256File(file),
 };
 
 function mergedDeps(overrides: Partial<PaneCommandDeps> = {}): PaneCommandDeps {
@@ -282,10 +299,19 @@ function requireStableDeliverySnapshot(expected: DeliveryManifestSnapshot, actua
   return actual;
 }
 
+function planningIdentity(state: AutopilotState): string {
+  return JSON.stringify({ schemaVersion: state.schemaVersion, ownerToken: state.ownerToken, phase: state.phase, repositoryRoot: state.repositoryRoot, epicId: state.epicId, branch: state.branch, worktreePath: state.worktreePath, prdPath: state.prdPath, prdSha256: state.prdSha256, planningBaseline: state.planningBaseline, createdAt: state.createdAt });
+}
+
+function requireExactPlanningState(actual: AutopilotState | undefined, expected: AutopilotState): AutopilotState {
+  if (!actual || actual.phase !== "planning-awaiting-split" || planningIdentity(actual) !== planningIdentity(expected)) throw new Error("planning autopilot authoritative state drift");
+  return actual;
+}
+
 export async function cmdPaneBuild(ctx: ExtensionCommandContext, args: string, overrides: Partial<PaneCommandDeps> = {}): Promise<EpicPaneCommandResult[]> {
   const epicIds = parseEpicIds(args);
-  if (epicIds.length === 0) {
-    ctx.ui.notify("用法:/wf build <epicId...>。build 只开/复用可见 pane,不会启动任何 role。", "error");
+  if (epicIds.length !== 1) {
+    ctx.ui.notify("用法:/wf build <epicId>。E41 build 一次必须精确指定一个 epic；build 不启动 role。", "error");
     return [];
   }
   const deps = mergedDeps(overrides);
@@ -336,11 +362,50 @@ export async function cmdPaneBuild(ctx: ExtensionCommandContext, args: string, o
         if (snapshot) snapshot = requireStableDeliverySnapshot(snapshot, beforeWorktree, "ensure 调用前");
         else if (beforeWorktree) throw new Error("delivery manifest appeared immediately before manual ensure; refusing downgrade");
         const manifest = snapshot?.manifest;
+        let planningContext: AutopilotContext | undefined;
+        let planningState: AutopilotState | undefined;
+        let planningBaseline: string | undefined;
+        if (!snapshot) {
+          const states = (deps.workflowStates?.(repositoryRoot) ?? []).filter((state) => state.epicId === epicId && path.resolve(state.repo) === repositoryRoot);
+          const existingTasks = deps.children(repositoryRoot, epicId).filter((issue) => issue.issue_type === "task");
+          if (states.length > 0 && existingTasks.length === 0) {
+            if (states.length !== 1) throw new Error(`epic ${epicId} 必须唯一定位 workflow state，实际 ${states.length}`);
+            const workflow = states[0];
+            const stateFile = reqPath(workflow, "state.json");
+            const prdPath = reqPath(workflow, "prd.md");
+            for (const [file, label] of [[stateFile, "workflow state"], [prdPath, "canonical PRD"]] as const) {
+              const stat = fs.lstatSync(file);
+              if (!stat.isFile() || stat.isSymbolicLink() || fs.realpathSync(file) !== path.resolve(file)) throw new Error(`${label} 必须是 canonical regular file:${file}`);
+            }
+            planningBaseline = deps.gitHead(repositoryRoot);
+            const prdSha256 = deps.sha256?.(prdPath);
+            if (!planningBaseline || !/^[0-9a-f]{40}$/.test(planningBaseline) || !prdSha256) throw new Error("无法绑定 canonical PRD SHA/main baseline");
+            planningContext = deps.resolveAutopilot?.(repositoryRoot, epicId);
+            if (!planningContext || !deps.readAutopilot || !deps.writeAutopilot) throw new Error("autopilot state authority unavailable");
+            planningState = deps.readAutopilot(planningContext);
+            if (planningState && (planningState.phase !== "planning-awaiting-split" || planningState.prdPath !== prdPath || planningState.prdSha256 !== prdSha256 || planningState.planningBaseline !== planningBaseline)) {
+              throw new Error("planning autopilot identity drift");
+            }
+          }
+        }
         const worktree = manifest
           ? (binding
             ? (deps.recreateBoundWorktree?.(repositoryRoot, epicId) ?? deps.ensureWorktree(repositoryRoot, epicId))
             : (deps.bindFreshWorktree?.(repositoryRoot, epicId, manifest.baselineHead) ?? deps.ensureWorktree(repositoryRoot, epicId)))
-          : deps.ensureWorktree(repositoryRoot, epicId);
+          : (planningBaseline
+            ? (deps.ensurePlanningWorktree?.(repositoryRoot, epicId, planningBaseline) ?? deps.ensureWorktree(repositoryRoot, epicId))
+            : deps.ensureWorktree(repositoryRoot, epicId));
+        if (planningState && (path.resolve(planningState.worktreePath) !== path.resolve(worktree.worktreePath) || planningState.branch !== worktree.branch)) {
+          throw new Error("planning worktree identity drift");
+        }
+        if (planningBaseline && worktree.head !== planningBaseline) {
+          throw new Error(`planning worktree baseline drift:expected=${planningBaseline},actual=${worktree.head}`);
+        }
+        if (planningContext && !planningState) {
+          const workflow = (deps.workflowStates?.(repositoryRoot) ?? []).find((state) => state.epicId === epicId)!;
+          const prdPath = reqPath(workflow, "prd.md");
+          planningState = createAutopilotState(planningContext, { prdPath, prdSha256: deps.sha256!(prdPath)!, planningBaseline: planningBaseline! });
+        }
         let boundDelivery = delivery;
         if (snapshot && manifest) {
           if (worktree.branch !== layout.branch || path.resolve(worktree.worktreePath) !== path.resolve(layout.worktreePath) || path.resolve(worktree.repositoryRoot) !== path.resolve(layout.repositoryRoot)) {
@@ -372,6 +437,21 @@ export async function cmdPaneBuild(ctx: ExtensionCommandContext, args: string, o
           throw new Error("delivery manifest appeared during manual build; refusing unbound pane open");
         }
 
+        if (planningContext && planningState) {
+          const workflow = (deps.workflowStates?.(repositoryRoot) ?? []).filter((state) => state.epicId === epicId && path.resolve(state.repo) === repositoryRoot);
+          if (workflow.length !== 1) throw new Error("planning workflow state drift before publication");
+          const currentPrdHash = deps.sha256?.(planningState.prdPath);
+          const currentMainHead = deps.gitHead(repositoryRoot);
+          const currentWorktreeHead = deps.gitHead(worktree.worktreePath);
+          const currentBranchHead = deps.branchHead?.(repositoryRoot, layout.branchRef) ?? currentWorktreeHead;
+          if (currentPrdHash !== planningState.prdSha256 || currentMainHead !== planningState.planningBaseline || currentWorktreeHead !== planningState.planningBaseline || currentBranchHead !== planningState.planningBaseline) {
+            throw new Error("planning PRD/main/worktree identity drift before state publication");
+          }
+          const authoritative = deps.readAutopilot!(planningContext);
+          if (authoritative) planningState = requireExactPlanningState(authoritative, planningState);
+          else { deps.writeAutopilot!(planningContext, planningState); planningState = requireExactPlanningState(deps.readAutopilot!(planningContext), planningState); }
+        }
+
         let opened: any;
         let status: any;
         try {
@@ -400,6 +480,16 @@ export async function cmdPaneBuild(ctx: ExtensionCommandContext, args: string, o
             // reporting it ready. Any drift fails and triggers idle close.
             boundDelivery = inspectDelivery(deps, layout, snapshot, deps.children(repositoryRoot, epicId), postOpenBranchHead, binding);
           }
+          if (planningContext && planningState) {
+            const currentPrdHash = deps.sha256?.(planningState.prdPath);
+            const currentMainHead = deps.gitHead(repositoryRoot);
+            const currentWorktreeHead = deps.gitHead(worktree.worktreePath);
+            const currentBranchHead = deps.branchHead?.(repositoryRoot, layout.branchRef) ?? currentWorktreeHead;
+            if (currentPrdHash !== planningState.prdSha256 || currentMainHead !== planningState.planningBaseline || currentWorktreeHead !== planningState.planningBaseline || currentBranchHead !== planningState.planningBaseline) {
+              throw new Error("planning PRD/main/worktree identity drift after pane open");
+            }
+            planningState = requireExactPlanningState(deps.readAutopilot!(planningContext), planningState);
+          }
         } catch (error) {
           if (opened?.ok) {
             const rollback = await api.closeProjectPane({ cwd: worktree.worktreePath, requireIdle: true });
@@ -418,6 +508,10 @@ export async function cmdPaneBuild(ctx: ExtensionCommandContext, args: string, o
           ...(boundDelivery ? [
             `  delivery:${boundDelivery.manifest.status} baseline=${boundDelivery.manifest.baselineHead}`,
             `  identity:prd=${boundDelivery.prdSha256.slice(0, 8)} split=${boundDelivery.splitSha256.slice(0, 8)} tasks=${boundDelivery.closedTaskCount}/${boundDelivery.totalTaskCount}`,
+          ] : []),
+          ...(planningState ? [
+            `  autopilot:${planningState.phase} prd=${planningState.prdSha256.slice(0, 8)} baseline=${planningState.planningBaseline}`,
+            `  next:在 visible pane 人工确认 Trust 后运行 /wf split`,
           ] : []),
           ...readyLines(tasks),
         ].join("\n");

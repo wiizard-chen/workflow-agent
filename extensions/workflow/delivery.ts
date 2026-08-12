@@ -19,6 +19,8 @@ export interface DeliveryTask {
   logicalId: string;
   title: string;
   depends_on: string[];
+  /** E41 split evidence; legacy E40 manifests normalize this to false. */
+  parallel_safe: boolean;
 }
 
 export interface DeliveryManifest {
@@ -260,7 +262,7 @@ function validateDeliveryManifest(value: unknown, file: string): DeliveryManifes
   const tasks: DeliveryTask[] = [];
   for (const item of value.tasks) {
     if (!isRecord(item)) throw new DeliveryPrepareError("INVALID_MANIFEST", "manifest task shape 无效");
-    const taskKeys = new Set(["id", "logicalId", "title", "depends_on"]);
+    const taskKeys = new Set(["id", "logicalId", "title", "depends_on", "parallel_safe"]);
     if ([...Object.keys(item)].some((key) => !taskKeys.has(key))) throw new DeliveryPrepareError("INVALID_MANIFEST", "manifest task 包含未知字段");
     if (typeof item.id !== "string" || !item.id || typeof item.logicalId !== "string" || !item.logicalId ||
         typeof item.title !== "string" || !item.title || !Array.isArray(item.depends_on) || !item.depends_on.every((dep) => typeof dep === "string" && dep.length > 0)) {
@@ -268,8 +270,9 @@ function validateDeliveryManifest(value: unknown, file: string): DeliveryManifes
     }
     if (taskIds.has(item.id) || logicalIds.has(item.logicalId)) throw new DeliveryPrepareError("INVALID_MANIFEST", `manifest task id/logicalId 重复:${item.id}`);
     if (new Set(item.depends_on).size !== item.depends_on.length) throw new DeliveryPrepareError("INVALID_MANIFEST", `manifest task dependency 重复:${item.id}`);
+    if (item.parallel_safe !== undefined && typeof item.parallel_safe !== "boolean") throw new DeliveryPrepareError("INVALID_MANIFEST", "manifest task parallel_safe 必须是 boolean");
     taskIds.add(item.id); logicalIds.add(item.logicalId);
-    tasks.push({ id: item.id, logicalId: item.logicalId, title: item.title, depends_on: [...item.depends_on] as string[] });
+    tasks.push({ id: item.id, logicalId: item.logicalId, title: item.title, depends_on: [...item.depends_on] as string[], parallel_safe: item.parallel_safe === true });
   }
   for (const [index, task] of tasks.entries()) {
     for (const dep of task.depends_on) {
@@ -497,7 +500,8 @@ export function validateDeliveryBinding(args: {
     readFile: (file) => file === splitPath ? splitSnapshot.text : fs.readFileSync(file, "utf8"),
     sha256: (file) => file === splitPath ? splitSnapshot.sha256 : sha256File(file),
   });
-  if (split.hash !== manifest.splitSha256 || JSON.stringify(split.tasks) !== JSON.stringify(manifest.tasks)) {
+  const normalizedManifestTasks = manifest.tasks.map((task) => ({ ...task, parallel_safe: task.parallel_safe === true }));
+  if (split.hash !== manifest.splitSha256 || JSON.stringify(split.tasks) !== JSON.stringify(normalizedManifestTasks)) {
     throw new DeliveryPrepareError("IDENTITY_DRIFT", `split identity drift:expected=${manifest.splitSha256},actual=${split.hash ?? "missing"}`);
   }
   const expectedIds = manifest.tasks.map((task) => task.id);
@@ -534,6 +538,7 @@ function validateSplit(split: any, splitPath: string, prdPath: string, prdHash: 
     throw new DeliveryPrepareError("IDENTITY_DRIFT", "split manifest 的 PRD path/hash 与 canonical PRD 不一致");
   }
   if (!Array.isArray(split.created) || split.created.length === 0) throw new DeliveryPrepareError("INVALID_SPLIT", "split manifest 缺少完整 created task graph");
+  const e41ParallelEvidence = split.created.some((item: any) => Object.prototype.hasOwnProperty.call(item ?? {}, "parallel_safe"));
   const logical = new Set<string>();
   const ids = new Set<string>();
   const tasks: DeliveryTask[] = split.created.map((item: any) => {
@@ -541,10 +546,13 @@ function validateSplit(split: any, splitPath: string, prdPath: string, prdHash: 
     const logicalId = String(item?.logicalId ?? "");
     const title = String(item?.title ?? "");
     const depsList = Array.isArray(item?.depends_on) ? item.depends_on.map(String) : undefined;
+    const parallelSafe = item?.parallel_safe === undefined ? false : item.parallel_safe;
+    if (e41ParallelEvidence && item?.parallel_safe === undefined) throw new DeliveryPrepareError("INVALID_SPLIT", "E41 split task 必须全部携带 parallel_safe");
     if (!id || !logicalId || !title || !depsList) throw new DeliveryPrepareError("INVALID_SPLIT", "split task 缺少 id/logicalId/title/depends_on");
+    if (typeof parallelSafe !== "boolean") throw new DeliveryPrepareError("INVALID_SPLIT", "split task parallel_safe 必须是 boolean");
     if (ids.has(id) || logical.has(logicalId)) throw new DeliveryPrepareError("INVALID_SPLIT", "split task id/logicalId 重复");
     ids.add(id); logical.add(logicalId);
-    return { id, logicalId, title, depends_on: depsList };
+    return { id, logicalId, title, depends_on: depsList, parallel_safe: parallelSafe };
   });
   for (const [index, task] of tasks.entries()) {
     for (const dep of task.depends_on) {

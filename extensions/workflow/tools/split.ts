@@ -27,10 +27,20 @@ import {
 // Production split materialization
 // ---------------------------------------------------------------------------
 
+export const SPLIT_LOGICAL_ID_MAX_LENGTH = 128;
+export const SPLIT_LOGICAL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+export function validSplitLogicalId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= SPLIT_LOGICAL_ID_MAX_LENGTH
+    && value !== "." && value !== ".." && SPLIT_LOGICAL_ID_PATTERN.test(value);
+}
+
 export interface SplitSubtaskInput {
   id: string;
   title: string;
   depends_on: string[];
+  /** E41 splitter evidence. Legacy E40 callers are normalized to false. */
+  parallel_safe?: boolean;
   spec: string;
 }
 
@@ -38,6 +48,7 @@ export interface SplitMaterializerDependencies {
   exists: (file: string) => boolean;
   readManifest: (file: string) => any;
   write: (file: string, contents: string) => void;
+  writeNewSpec: (file: string, contents: string, canonicalParent: string) => void;
   sha256File: (file: string) => string | undefined;
   children: typeof bd.children;
   create: typeof bd.create;
@@ -59,12 +70,14 @@ export interface CreatedSplitTask {
   logicalId: string;
   title: string;
   depends_on: string[];
+  parallel_safe: boolean;
 }
 
 const defaultSplitMaterializerDependencies: SplitMaterializerDependencies = {
   exists: (file) => fs.existsSync(file),
   readManifest: (file) => readJson(file),
   write: (file, contents) => fs.writeFileSync(file, contents),
+  writeNewSpec: (file, contents, canonicalParent) => writeNewSpecNoFollow(file, contents, canonicalParent),
   sha256File,
   children: bd.children,
   create: bd.create,
@@ -73,6 +86,22 @@ const defaultSplitMaterializerDependencies: SplitMaterializerDependencies = {
   slug,
   now: () => new Date().toISOString(),
 };
+
+export function writeNewSpecNoFollow(file: string, contents: string, canonicalParent: string): void {
+  const parent = path.dirname(file);
+  const parentStat = fs.lstatSync(parent);
+  if (!parentStat.isDirectory() || parentStat.isSymbolicLink() || fs.realpathSync(parent) !== canonicalParent || path.resolve(parent) !== canonicalParent) {
+    throw new Error(`spec parent canonical identity drift:${parent}`);
+  }
+  const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+  const fd = fs.openSync(file, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | noFollow, 0o600);
+  try {
+    fs.writeFileSync(fd, contents, "utf8");
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
 /**
  * Materialize an approved PRD into canonical specs, Beads tasks, dependencies,
@@ -113,11 +142,29 @@ export function materializeProductionSplit(args: {
     };
   }
 
+  const normalizedSubtasks = subtasks.map((task) => ({ ...task, parallel_safe: task.parallel_safe === true }));
+  const subtasksRoot = path.resolve(reqPath(workflow, "subtasks"));
+  let subtasksRootStat: fs.Stats;
+  try { subtasksRootStat = fs.lstatSync(subtasksRoot); }
+  catch (error) { return { kind: "error", message: `错误:canonical subtasks 目录不存在:${subtasksRoot}:${(error as Error).message}` }; }
+  if (!subtasksRootStat.isDirectory() || subtasksRootStat.isSymbolicLink() || fs.realpathSync(subtasksRoot) !== subtasksRoot) {
+    return { kind: "error", message: `错误:subtasks 必须是 canonical real directory:${subtasksRoot}` };
+  }
+  const specTargets = new Map<string, string>();
   const logicalIds = new Set<string>();
-  for (const r of subtasks) {
-    if (!r?.id?.trim() || !r?.title?.trim() || !r?.spec?.trim()) {
-      return { kind: "error", message: "错误:每个 subtask 必须有非空 id/title/spec" };
+  for (const r of normalizedSubtasks) {
+    if (!validSplitLogicalId(r?.id) || !r?.title?.trim() || !r?.spec?.trim()) {
+      return { kind: "error", message: "错误:每个 subtask 必须有安全 logical id 与非空 title/spec" };
     }
+    const specTarget = path.resolve(subtasksRoot, `${r.id}-${deps.slug(r.title)}.md`);
+    if (path.dirname(specTarget) !== subtasksRoot || specTarget !== path.join(subtasksRoot, path.basename(specTarget))) {
+      return { kind: "error", message: `错误:${r.id} spec target 必须是 canonical subtasks 下的 immediate file` };
+    }
+    try {
+      const existing = fs.lstatSync(specTarget);
+      return { kind: "error", message: `错误:拒绝覆盖 preexisting spec target:${specTarget} (${existing.isSymbolicLink() ? "symlink" : "entry"})` };
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return { kind: "error", message: `错误:无法验证 spec target:${specTarget}` }; }
+    specTargets.set(r.id, specTarget);
     if (logicalIds.has(r.id)) return { kind: "error", message: `错误:重复 subtask id:${r.id}` };
     for (const dep of r.depends_on || []) {
       if (!logicalIds.has(dep)) return { kind: "error", message: `错误:${r.id} 的依赖 ${dep} 必须指向前面已定义的 task` };
@@ -128,18 +175,17 @@ export function materializeProductionSplit(args: {
   const created: CreatedSplitTask[] = [];
   deps.write(manifestPath, JSON.stringify({
     status: "creating", prdPath: canonicalPrdPath, prdSha256,
-    intended: subtasks.map((r) => ({ id: r.id, title: r.title, depends_on: r.depends_on })),
+    intended: normalizedSubtasks.map((r) => ({ id: r.id, title: r.title, depends_on: r.depends_on, parallel_safe: r.parallel_safe })),
     created, startedAt: deps.now(),
   }, null, 2) + "\n");
   try {
     const idToBd = new Map<string, string>();
-    for (const r of subtasks) {
-      const file = `subtasks/${r.id}-${deps.slug(r.title)}.md`;
-      deps.write(reqPath(workflow, file), `# ${r.title}\n\n${String(r.spec).replace(/\r/g, "")}\n`);
-      const specAbs = reqPath(workflow, file);
+    for (const r of normalizedSubtasks) {
+      const specAbs = specTargets.get(r.id)!;
+      deps.writeNewSpec(specAbs, `# ${r.title}\n\n${String(r.spec).replace(/\r/g, "")}\n`, subtasksRoot);
       const bdId = deps.create(workflow.repo, { title: r.title, type: "task", parent: workflow.epicId, notes: `规格文件:${specAbs}` });
       idToBd.set(r.id, bdId);
-      created.push({ id: bdId, logicalId: r.id, title: r.title, depends_on: r.depends_on || [] });
+      created.push({ id: bdId, logicalId: r.id, title: r.title, depends_on: r.depends_on || [], parallel_safe: r.parallel_safe });
       deps.write(manifestPath, JSON.stringify({ status: "creating", prdPath: canonicalPrdPath, prdSha256, created }, null, 2) + "\n");
     }
     for (const c of created) for (const depLogical of c.depends_on) {
@@ -195,6 +241,7 @@ export function registerSplitTool(pi: ExtensionAPI): void {
         id: Type.String({ description: "逻辑 id,如 01" }),
         title: Type.String(),
         depends_on: Type.Array(Type.String()),
+        parallel_safe: Type.Optional(Type.Boolean({ description: "E41 evidence; legacy callers default to false" })),
         spec: Type.String({ description: "完整 Markdown 规格" }),
       }), { minItems: 1 }),
     }),

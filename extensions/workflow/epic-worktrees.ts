@@ -67,6 +67,18 @@ export interface EpicWorktreeOptions {
 
 const EPIC_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
+export function ensureExactBaselineEpicWorktree(repository: string, epicId: string, baselineHead: string, options: EpicWorktreeOptions = {}): EnsureEpicWorktreeResult {
+  const layout = resolveEpicWorktreeLayout(repository, epicId, options);
+  const records = readAllWorktrees(layout.repositoryRoot, options);
+  const targetRecord = records.find((record) => path.resolve(record.path) === path.resolve(layout.worktreePath));
+  if (targetRecord) {
+    const existing = validateExisting(layout, targetRecord, options);
+    if (existing.head !== baselineHead) throw new EpicWorktreeError("WORKTREE_IDENTITY_MISMATCH", `Existing planning worktree baseline drift: expected=${baselineHead}, actual=${existing.head}`, { baselineHead, actualHead: existing.head });
+    return existing;
+  }
+  return createFreshEpicWorktree(repository, epicId, baselineHead, options);
+}
+
 function defaultGit(cwd: string, args: string[]): GitResult {
   const result = spawnSync("git", ["-C", cwd, ...args], {
     encoding: "utf8",

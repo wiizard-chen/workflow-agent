@@ -90,6 +90,14 @@ export function pinnedPiSubagentsRoots(
   return [...new Set(roots.map((root) => path.resolve(root)))];
 }
 
+function pinnedTrackedFileIsExact(packageRoot: string, relative: string): boolean {
+  const result = spawnSync("git", ["-C", packageRoot, "diff", "--quiet", PINNED_PI_SUBAGENTS_COMMIT, "--", relative], {
+    encoding: "utf8",
+    timeout: 5_000,
+  });
+  return result.status === 0;
+}
+
 export function pinnedPiSubagentsRuntimeExtensionPaths(
   sourceProjectRoot: string,
   agentHome = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent"),
@@ -98,7 +106,11 @@ export function pinnedPiSubagentsRuntimeExtensionPaths(
   const relative = path.join("src", "runs", "shared", "subagent-prompt-runtime.ts");
   for (const root of pinnedPiSubagentsRoots(sourceProjectRoot, agentHome, explicitRoot)) {
     const file = path.join(root, relative);
-    if (defaultPinnedHead(root) === PINNED_PI_SUBAGENTS_COMMIT && fs.existsSync(file)) return [fs.realpathSync(file)];
+    if (defaultPinnedHead(root) !== PINNED_PI_SUBAGENTS_COMMIT || !fs.existsSync(file)) continue;
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink() || fs.realpathSync(file) !== path.resolve(file)) continue;
+    if (!pinnedTrackedFileIsExact(root, relative)) continue;
+    return [file];
   }
   return [];
 }

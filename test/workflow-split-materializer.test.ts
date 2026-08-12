@@ -6,6 +6,7 @@ import { ensureRequirementDirs, readJson, sha256File } from "../extensions/workf
 import { saveState, slug, type WorkflowState } from "../extensions/lib.ts";
 import {
   materializeProductionSplit,
+  writeNewSpecNoFollow,
   type SplitMaterializerDependencies,
 } from "../extensions/workflow/tools/split.ts";
 import type { BdIssue } from "../extensions/bd.ts";
@@ -24,6 +25,7 @@ function fixture() {
     exists: fs.existsSync,
     readManifest: readJson,
     write: (file, contents) => fs.writeFileSync(file, contents),
+    writeNewSpec: writeNewSpecNoFollow,
     sha256File,
     children: () => children,
     create: (_repo, opts) => {
@@ -40,8 +42,8 @@ function fixture() {
 }
 
 const subtasks = [
-  { id: "01", title: "First task", depends_on: [], spec: "first spec" },
-  { id: "02", title: "Second task", depends_on: ["01"], spec: "second spec" },
+  { id: "01", title: "First task", depends_on: [], parallel_safe: false, spec: "first spec" },
+  { id: "02", title: "Second task", depends_on: ["01"], parallel_safe: true, spec: "second spec" },
 ];
 
 console.log("production split materializer:");
@@ -54,6 +56,7 @@ console.log("production split materializer:");
   assert.deepEqual(f.children.map((issue) => issue.id), ["task-1", "task-2"]);
   assert.deepEqual(dependencies, [["task-2", "task-1", "blocks"]]);
   assert.equal(readJson(f.manifestPath)?.status, "complete");
+  assert.deepEqual(readJson(f.manifestPath)?.created.map((task: any) => task.parallel_safe), [false, true]);
   assert.equal(fs.readFileSync(path.join(f.repo, ".workflow", f.workflow.reqId, "subtasks/01-first-task.md"), "utf8"), "# First task\n\nfirst spec\n");
   assert.deepEqual(f.workflow.subtaskIds, ["task-1", "task-2"]);
 
@@ -107,4 +110,32 @@ console.log("production split materializer:");
   assert.match(invalid.kind === "error" ? invalid.message : "", /前面已定义/);
 }
 
-console.log("  ✓ create/dependency/manifest/state/reuse/drift/partial-failure validation");
+{
+  for (const id of ["../../../outside", "a/b", "a\\b", ".", "..", " id", "id ", "a\n", "a\0"]) {
+    const f = fixture(); let writes = 0; let creates = 0; let edges = 0;
+    f.deps.write = () => { writes++; }; f.deps.writeNewSpec = () => { writes++; }; f.deps.create = () => { creates++; return "unexpected"; }; f.deps.depAdd = () => { edges++; };
+    const result = materializeProductionSplit({ ...f, subtasks: [{ id, title: "Bad", depends_on: [], parallel_safe: false, spec: "spec" }] });
+    assert.equal(result.kind, "error", JSON.stringify(id)); assert.equal(writes, 0, JSON.stringify(id)); assert.equal(creates, 0); assert.equal(edges, 0);
+  }
+}
+
+{
+  const f = fixture();
+  const outside = path.join(f.repo, "outside.md");
+  fs.writeFileSync(outside, "outside-safe\n");
+  let creates = 0; let edges = 0;
+  const defaultWriteNewSpec = f.deps.writeNewSpec;
+  f.deps.writeNewSpec = (file, contents, canonicalParent) => {
+    fs.symlinkSync(outside, file);
+    defaultWriteNewSpec(file, contents, canonicalParent);
+  };
+  f.deps.create = () => { creates++; return "unexpected"; };
+  f.deps.depAdd = () => { edges++; };
+  const result = materializeProductionSplit({ ...f, subtasks: [subtasks[0]] });
+  assert.equal(result.kind, "partial-failure");
+  assert.equal(creates, 0); assert.equal(edges, 0);
+  assert.equal(fs.readFileSync(outside, "utf8"), "outside-safe\n");
+  assert.equal(readJson(f.manifestPath)?.status, "failed");
+}
+
+console.log("  ✓ create/dependency/manifest/state/reuse/drift/partial-failure/logical-id/no-follow validation");

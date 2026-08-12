@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -109,6 +110,62 @@ test("build validates preflight, opens one visible pane, checks status, and only
   }
 });
 
+test("build requires exactly one epic in E41 normal mode", async () => {
+  const f = fixture();
+  try {
+    const { ctx, notifications } = context(f.root);
+    assert.deepEqual(await cmdPaneBuild(ctx, "epic-one epic-two", f.deps), []);
+    assert.equal(f.calls.length, 0);
+    assert.match(notifications.at(-1)!.message, /精确指定一个 epic/);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("build-before-split binds canonical PRD/main baseline, opens visible pane, and persists planning state without Trust inference", async () => {
+  const f = fixture();
+  try {
+    const repo = path.join(f.root, "repo"); const req = path.join(repo, ".workflow", "req");
+    fs.mkdirSync(req, { recursive: true }); fs.writeFileSync(path.join(req, "state.json"), "{}\n"); fs.writeFileSync(path.join(req, "prd.md"), "# PRD\n");
+    let stored: any;
+    const baseline = "a".repeat(40); const prdSha = createHash("sha256").update("# PRD\n").digest("hex");
+    const deps: any = {
+      ...f.deps,
+      children: () => [], readyTasks: () => [], readDeliveryManifest: () => undefined,
+      workflowStates: () => [{ reqId: "req", name: "planning", repo, mode: "plan", createdAt: "now", epicId: "epic-one", subtaskIds: [] }],
+      resolveAutopilot: () => ({ repositoryRoot: repo, epicId: "epic-one", branch: "epic/epic-one", worktreeBase: f.root, worktreePath: f.worktree, runtimeRoot: path.join(f.root, ".pi-workflow-runtime", "epic-one"), statePath: path.join(f.root, ".pi-workflow-runtime", "epic-one", "autopilot.json"), lockPath: path.join(f.root, ".pi-workflow-runtime", "epic-one", "autopilot.lock") }),
+      readAutopilot: () => stored, writeAutopilot: (_context: any, state: any) => { stored = state; }, sha256: () => prdSha, gitHead: () => baseline,
+      ensurePlanningWorktree: () => ({ ...f.deps.ensureWorktree(repo, "epic-one"), head: baseline }),
+    };
+    const { ctx, notifications } = context(f.root);
+    const results = await cmdPaneBuild(ctx, "epic-one", deps);
+    assert.equal(results[0].ok, true, results[0].error);
+    const replay = await cmdPaneBuild(ctx, "epic-one", deps);
+    assert.equal(replay[0].ok, true, replay[0].error);
+    assert.equal(stored.phase, "planning-awaiting-split"); assert.equal(stored.planningBaseline, baseline); assert.equal(stored.prdSha256, prdSha);
+    assert.equal(results[0].trust, "human-verification-required"); assert.match(notifications.at(-1)!.message, /人工确认 Trust 后运行 \/wf split/);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+test("build-before-split publishes state before pane open and fails closed on state write/race", async () => {
+  for (const mode of ["write-failure", "raced-state", "post-open-prd-drift"] as const) {
+    const f = fixture();
+    try {
+      const repo = path.join(f.root, "repo"); const req = path.join(repo, ".workflow", "req"); fs.mkdirSync(req, { recursive: true });
+      fs.writeFileSync(path.join(req, "state.json"), "{}\n"); fs.writeFileSync(path.join(req, "prd.md"), "# PRD\n");
+      const prdSha = createHash("sha256").update("# PRD\n").digest("hex"); const baseline = "a".repeat(40); let stored: any; let openSawState = false; let prdDrifted = false;
+      const deps: any = { ...f.deps, children: () => [], readyTasks: () => [], readDeliveryManifest: () => undefined,
+        workflowStates: () => [{ reqId: "req", name: "planning", repo, mode: "plan", createdAt: "now", epicId: "epic-one", subtaskIds: [] }],
+        resolveAutopilot: () => ({ repositoryRoot: repo, epicId: "epic-one", branch: "epic/epic-one", worktreeBase: f.root, worktreePath: f.worktree, runtimeRoot: path.join(f.root, ".pi-workflow-runtime", "epic-one"), statePath: path.join(f.root, ".pi-workflow-runtime", "epic-one", "autopilot.json"), lockPath: path.join(f.root, ".pi-workflow-runtime", "epic-one", "autopilot.lock") }),
+        readAutopilot: () => stored, writeAutopilot: (_c: any, state: any) => { if (mode === "write-failure") throw new Error("state fsync failed"); stored = mode === "raced-state" ? { ...state, ownerToken: "11111111-1111-4111-8111-111111111111" } : state; },
+        sha256: () => prdDrifted ? "c".repeat(64) : prdSha, gitHead: () => baseline, branchHead: () => baseline, ensurePlanningWorktree: () => ({ ...f.deps.ensureWorktree(repo, "epic-one"), head: baseline }),
+        loadApi: async () => { f.api.openProjectPane = async (request: any) => { f.calls.push(["open", request]); openSawState = !!stored; if (mode === "post-open-prd-drift") prdDrifted = true; return { ok: true, data: { disposition: "opened", projectRoot: f.worktree, binding: { paneId: "pane-1", projectRoot: f.worktree, herdrVersion: "herdr 0.8.0" } } }; }; return f.api; },
+      };
+      const result = await cmdPaneBuild(context(f.root).ctx, "epic-one", deps);
+      assert.equal(result[0].ok, false, mode);
+      if (mode === "write-failure") assert.equal(f.calls.some(([name]) => name === "open"), false);
+      else if (mode === "raced-state") assert.equal(f.calls.some(([name]) => name === "open"), false);
+      else { assert.equal(openSawState, true); assert.match(result[0].error ?? "", /after pane open/); }
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }
+});
 test("build requires explicit epics and fails before mutation on runtime version drift", async () => {
   const f = fixture();
   try {

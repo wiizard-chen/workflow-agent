@@ -10,7 +10,7 @@ import { syncSubagentCapabilityCeiling, validateAdvisoryLaunchContract, clearOrp
 import {
   cmdAbort, cmdAnalyze, cmdBug, cmdDone, cmdExecute, cmdNew, cmdPlan,
   cmdPrd, cmdResearch, cmdOracle, cmdResume, cmdStatus, cmdTask, cmdVerify,
-  cmdPaneBuild, cmdPaneStatus, cmdPaneClose, cmdPaneNext, cmdPaneReview, cmdPaneVerify,
+  cmdPaneBuild, cmdPaneStatus, cmdPaneClose, cmdPaneNext, cmdPaneReview, cmdPaneVerify, cmdPaneSplit,
   cmdPrepare,
   confirmAndSaveSuggestedVerifyCommand,
 } from "./commands.ts";
@@ -270,9 +270,9 @@ export default function workflowExtension(pi: ExtensionAPI): void {
 
   // Commands (always registered — there's only one session now, no WF_ROLE split).
   pi.registerCommand("wf", {
-      description: "workflow 流水线:new / research / analyze / prd / oracle / prepare / build / next / review / status / close / verify / execute / resume / bug / task / done / abort",
+      description: "workflow 流水线:new / research / analyze / prd / oracle / prepare / build / split / next / review / status / close / verify / execute / resume / bug / task / done / abort",
       getArgumentCompletions: (prefix: string) => {
-        const subs = ["new", "research", "analyze", "prd", "oracle", "prepare", "build", "next", "review", "status", "close", "verify", "execute", "resume", "bug", "task", "done", "abort", "help"];
+        const subs = ["new", "research", "analyze", "prd", "oracle", "prepare", "build", "split", "next", "review", "status", "close", "verify", "execute", "resume", "bug", "task", "done", "abort", "help"];
         const f = subs.filter((s) => s.startsWith(prefix));
         return f.length ? f.map((s) => ({ value: s, label: s })) : null;
       },
@@ -293,6 +293,12 @@ export default function workflowExtension(pi: ExtensionAPI): void {
           }
           case "build": await cmdPaneBuild(ctx, rest); break;
           case "prepare": cmdPrepare(ctx, rest); break;
+          case "split": {
+            if (rest) { ctx.ui.notify("用法:/wf split（仅在 planning epic pane root）", "error"); break; }
+            const result = await cmdPaneSplit(ctx, pi.events);
+            ctx.ui.notify(result.summary, result.ok ? "info" : "warning");
+            break;
+          }
           case "next": await cmdPaneNext(ctx, rest, pi.events); break;
           case "review": await cmdPaneReview(ctx, rest, pi.events); break;
           case "status": {
@@ -330,7 +336,8 @@ export default function workflowExtension(pi: ExtensionAPI): void {
               "/execute [prd路径]      进入 build;要求非空验证命令",
               "/execute --dry-run      对 approved PRD 生成/复用 production spec + Beads task/dependency；不派 dev、不改业务代码",
               "/wf prepare <epicId>    从 canonical main root 绑定 PRD/split/task/baseline，生成 external delivery manifest 并分配全部 task",
-              "/wf build <epic...>     仅接受 complete delivery；创建/复用 epic worktree，打开可见 Herdr pane并显示 ready task；不启动 role",
+              "/wf build <epicId>      task 尚不存在时创建/复用 exact-baseline planning worktree，打开 pane 并写 planning-awaiting-split；已有 delivery 保留 E40 recovery build",
+              "/wf split               仅在 owned planning pane 启动 fresh read-only splitter，验证后 materialize/readback/prepare/promote 到 prepared-awaiting-go",
               "/wf next <taskId>       仅在 owned epic pane root 显式选择一个 ready task，前台 V2 no-commit dev 后安全集成 commit",
               "/wf review <taskId>     仅在 task integration 后前台启动一个 structured reviewer；pass 才 close task，绝不自动 next",
               "/wf status [epic...]   显示 delivery 进度、pane/worktree/branch/runtime/trust/ready；无参数兼容当前 workflow status",

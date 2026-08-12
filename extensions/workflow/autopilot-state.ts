@@ -133,6 +133,8 @@ export interface DeliveryIdentityInspection {
   bindingSchemaVersion: 1;
   manifestStatus: "complete";
   graphStatus: "passed" | "failed";
+  worktreeHead: string;
+  worktreeHeadRelation: "exact-baseline" | "descendant";
   manifestSha256: string;
   bindingSha256: string;
   bindingManifestSha256: string;
@@ -460,14 +462,22 @@ function defaultDeliveryIdentityInspection(state: AutopilotState, context: Autop
   const layout = resolveEpicWorktreeLayout(context.repositoryRoot, context.epicId, { worktreeRoot: context.worktreeBase });
   const children = bd.children(context.repositoryRoot, context.epicId);
   const dependencyEdges = bd.dependencyEdges(context.repositoryRoot, snapshot.manifest.tasks.map((task) => task.id));
+  const worktreeHead = gitHead(context.worktreePath);
+  if (!worktreeHead || !/^[0-9a-f]{40}$/.test(worktreeHead)) throw new AutopilotStateError("DELIVERY_IDENTITY_DRIFT", "delivery-bound worktree HEAD missing");
   const graphInspection = validateDeliveryBinding({
     manifest: snapshot.manifest, layout, repositoryRoot: context.repositoryRoot, children, dependencyEdges,
-    head: gitHead(context.repositoryRoot), receipt, manifestSha256: snapshot.sha256,
+    head: gitHead(context.repositoryRoot), worktreeHead, receipt, manifestSha256: snapshot.sha256,
   });
+  const effectivePhase = state.phase === "awaiting-human" ? state.suspendedPhase : state.phase;
+  const worktreeHeadRelation = worktreeHead === state.planningBaseline ? "exact-baseline" : "descendant";
+  if (effectivePhase === "prepared-awaiting-go" && worktreeHeadRelation !== "exact-baseline") {
+    throw new AutopilotStateError("DELIVERY_IDENTITY_DRIFT", `prepared-awaiting-go requires exact planning baseline HEAD:${worktreeHead}`);
+  }
   return {
     status: "passed", manifestSchemaVersion: snapshot.manifest.schemaVersion, bindingSchemaVersion: receipt.schemaVersion,
     manifestStatus: "complete",
     graphStatus: "passed",
+    worktreeHead, worktreeHeadRelation,
     manifestSha256: snapshot.sha256,
     bindingSha256,
     bindingManifestSha256: receipt.manifestSha256,
@@ -482,7 +492,9 @@ function assertDeliveryIdentityInspection(state: AutopilotState, context: Autopi
   const inspection = (options.inspectDeliveryIdentity ?? defaultDeliveryIdentityInspection)(state, context);
   if (inspection.status !== "passed" || inspection.manifestSchemaVersion !== 1 || inspection.bindingSchemaVersion !== 1
     || inspection.manifestStatus !== "complete" || inspection.graphStatus !== "passed"
-    || inspection.manifestSha256 !== state.deliveryManifestSha256 || inspection.bindingSha256 !== state.deliveryBindingSha256
+    || inspection.worktreeHeadRelation !== ((state.phase === "prepared-awaiting-go" || (state.phase === "awaiting-human" && state.suspendedPhase === "prepared-awaiting-go")) ? "exact-baseline" : inspection.worktreeHeadRelation)
+    || !/^[0-9a-f]{40}$/.test(inspection.worktreeHead) || inspection.manifestSha256 !== state.deliveryManifestSha256
+    || inspection.bindingSha256 !== state.deliveryBindingSha256
     || inspection.bindingManifestSha256 !== state.deliveryManifestSha256
     || inspection.repositoryRoot !== state.repositoryRoot || inspection.epicId !== state.epicId
     || inspection.branch !== state.branch || path.resolve(inspection.worktreePath) !== path.resolve(state.worktreePath)

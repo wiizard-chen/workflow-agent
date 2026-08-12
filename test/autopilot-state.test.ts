@@ -29,6 +29,7 @@ function bindingHash(context: AutopilotContext): string {
 function passedInspection(state: AutopilotState, context?: AutopilotContext): DeliveryIdentityInspection {
   return {
     status: "passed", manifestSchemaVersion: 1, bindingSchemaVersion: 1, manifestStatus: "complete", graphStatus: "passed",
+    worktreeHead: state.planningBaseline, worktreeHeadRelation: "exact-baseline",
     manifestSha256: state.deliveryManifestSha256!, bindingSha256: context ? bindingHash(context) : state.deliveryBindingSha256!,
     bindingManifestSha256: state.deliveryManifestSha256!,
     repositoryRoot: state.repositoryRoot, epicId: state.epicId, branch: state.branch, worktreePath: state.worktreePath,
@@ -216,6 +217,7 @@ test("authoritative delivery inspection is mandatory and rejects semantic drift 
       ["failed", (x: DeliveryIdentityInspection) => ({ ...x, graphStatus: "failed" })],
       ["binding-mismatch", (x: DeliveryIdentityInspection) => ({ ...x, bindingManifestSha256: "f".repeat(64) })],
       ["identity-mismatch", (x: DeliveryIdentityInspection) => ({ ...x, epicId: "foreign" })],
+      ["prepared-head-descendant", (x: DeliveryIdentityInspection) => ({ ...x, worktreeHead: "b".repeat(40), worktreeHeadRelation: "descendant" as const })],
     ] as const) {
       assert.throws(() => writeState(f.context, p, { inspectDeliveryIdentity: (state, context) => mutate(passedInspection(state, context)) }), /delivery semantic identity inspection failed/, name);
     }
@@ -417,6 +419,14 @@ test("splitter effective runtime boundary rejects extensions, settings inheritan
     assert.throws(() => assertSplitterRuntimeBoundary(f.repo), /defaultExtensions/);
     fs.writeFileSync(path.join(agentHome, "settings.json"), JSON.stringify({ subagents: { agentOverrides: { "pi-workflow.splitter": { tools: ["bash"] } } } }));
     assert.throws(() => assertSplitterRuntimeBoundary(f.repo), /override/);
+    fs.writeFileSync(path.join(agentHome, "settings.json"), "{}\n");
+    const refinement = path.join(f.repo, ".pi-subagents", "refinements", "pi-workflow.splitter.md");
+    fs.mkdirSync(path.dirname(refinement), { recursive: true });
+    fs.writeFileSync(refinement, "valid project-local refinement\n");
+    assert.throws(() => assertSplitterRuntimeBoundary(f.repo), /refinement overlay/);
+    fs.rmSync(refinement);
+    fs.symlinkSync(path.join(f.repo, ".workflow"), refinement);
+    assert.throws(() => assertSplitterRuntimeBoundary(f.repo), /refinement overlay/);
   } finally {
     clearSplitterCapabilityCeiling(sessionId);
     if (oldDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldDir;
@@ -426,45 +436,38 @@ test("splitter effective runtime boundary rejects extensions, settings inheritan
   }
 });
 
-test("splitter public preflight rejects effective intercom/extensions/source/model/context/output drift", async () => {
+test("splitter public preflight validates actual structured request/digest and rejects capability/provenance drift", async () => {
   const source = path.resolve(new URL("../.pi/agents/splitter.md", import.meta.url).pathname);
   const cwd = path.resolve("/tmp/splitter-preflight-repo");
-  const output = path.resolve("/tmp/splitter-preflight-output.json");
-  const input = { agent: "pi-workflow.splitter", task: "split", context: "fresh", cwd, output, model: "provider/model", thinking: "high" };
+  const input = { requestId: "request-1", ownerRunId: "owner-1", nodeId: "split-1", agent: "pi-workflow.splitter", task: "split", context: "fresh", cwd, model: "provider/model", thinking: "high", timeoutMs: 1_000, artifacts: true, result: { kind: "structured", schema: { type: "object" } } };
   const ctx = { sessionManager: { getSessionId: () => "splitter-preflight-session" } };
   const oldExtra = process.env.PI_SUBAGENT_EXTRA_AGENT_DIRS;
   const oldParent = process.env.PI_SUBAGENT_PARENT_SESSION;
   try {
-    delete process.env.PI_SUBAGENT_EXTRA_AGENT_DIRS;
-    delete process.env.PI_SUBAGENT_PARENT_SESSION;
+    delete process.env.PI_SUBAGENT_EXTRA_AGENT_DIRS; delete process.env.PI_SUBAGENT_PARENT_SESSION;
     registerSplitterCapabilityCeiling(ctx);
     const registry = (globalThis as any)[Symbol.for("pi-subagents.capability-ceiling.v1")] as Map<string, Map<symbol, any>>;
     const capabilityCeiling = [...registry.get("splitter-preflight-session")!.values()][0].ceiling;
+    const runtimeExtension = "/exact/pinned/subagent-prompt-runtime.ts";
     const contract = (overrides: Record<string, unknown> = {}) => ({
-      agent: { source: "project", filePath: source }, context: "fresh", model: "provider/model", thinking: "high",
-      roots: { cwd, outputPath: output },
-      tools: {
-        effectiveAllowlist: [...SPLITTER_TOOLS], internalTools: [], configuredExtensions: [], runtimeExtensions: [],
-        toolExtensionPaths: [], effectiveMcpTools: [], disableAmbientExtensions: true,
-        capabilityAudit: { effectiveTools: [...SPLITTER_TOOLS], extensionsDenied: true },
-      },
+      runId: input.requestId, launchContractDigest: "d".repeat(64), agent: { source: "project", filePath: source }, context: "fresh", model: "provider/model", thinking: "high",
+      roots: { cwd },
+      tools: { effectiveAllowlist: [...SPLITTER_TOOLS, "structured_output"], internalTools: ["structured_output"], configuredExtensions: [], runtimeExtensions: [runtimeExtension], toolExtensionPaths: [], effectiveMcpTools: [], disableAmbientExtensions: true, capabilityAudit: { effectiveTools: [...SPLITTER_TOOLS, "structured_output"], extensionsDenied: true } },
       ...overrides,
     });
-    const apis = (resolved: any) => ({
-      resolveCurrentSubagentCapabilityCeiling: () => capabilityCeiling,
-      resolveSubagentLaunchContract: async () => ({ ok: true, contract: resolved }),
-    });
-    const expected = { agentFile: source, cwd, output, model: "provider/model", effort: "high", trustedRuntimeExtensions: [] };
-    assert.equal(await validateSplitterCapabilityPreflight(input, ctx, expected, apis(contract())), undefined);
+    let converted: any;
+    const apis = (resolved: any) => ({ resolveCurrentSubagentCapabilityCeiling: () => capabilityCeiling, resolveSubagentLaunchContract: async (value: any) => { converted = value; return { ok: true, contract: resolved }; } });
+    const expected = { agentFile: source, cwd, model: "provider/model", effort: "high", trustedRuntimeExtensions: [runtimeExtension] };
+    assert.deepEqual(await validateSplitterCapabilityPreflight(input, ctx, expected, apis(contract())), { ok: true, baseLaunchContractDigest: "d".repeat(64) });
+    assert.equal(converted.output, false); assert.deepEqual(converted.outputSchema, input.result.schema); assert.equal(converted.artifacts, true); assert.equal(converted.runId, input.requestId);
     for (const [name, drift] of [
-      ["intercom", { tools: { ...contract().tools, effectiveAllowlist: [...SPLITTER_TOOLS, "intercom"] } }],
-      ["contact", { tools: { ...contract().tools, internalTools: ["contact_supervisor"] } }],
-      ["extensions", { tools: { ...contract().tools, runtimeExtensions: ["evil.ts"] } }],
-      ["source", { agent: { source: "package", filePath: source } }],
-      ["model", { model: "wrong" }], ["effort", { thinking: "low" }], ["context", { context: "fork" }],
-      ["output", { roots: { cwd, outputPath: `${output}.wrong` } }],
-    ] as const) assert.ok(await validateSplitterCapabilityPreflight(input, ctx, expected, apis(contract(drift))), name);
-    assert.match(await validateSplitterCapabilityPreflight({ ...input, context: "fork" }, ctx, expected, apis(contract())) ?? "", /envelope drift/);
+      ["intercom", { tools: { ...contract().tools, effectiveAllowlist: [...SPLITTER_TOOLS, "structured_output", "intercom"] } }],
+      ["contact", { tools: { ...contract().tools, internalTools: ["structured_output", "contact_supervisor"] } }],
+      ["extensions", { tools: { ...contract().tools, runtimeExtensions: ["evil.ts"] } }], ["source", { agent: { source: "package", filePath: source } }],
+      ["model", { model: "wrong" }], ["effort", { thinking: "low" }], ["context", { context: "fork" }], ["output", { roots: { cwd, outputPath: "/tmp/forbidden" } }],
+      ["digest", { launchContractDigest: "missing" }],
+    ] as const) assert.equal((await validateSplitterCapabilityPreflight(input, ctx, expected, apis(contract(drift)))).ok, false, name);
+    assert.equal((await validateSplitterCapabilityPreflight({ ...input, context: "fork" }, ctx, expected, apis(contract()))).ok, false);
   } finally {
     clearSplitterCapabilityCeiling("splitter-preflight-session");
     if (oldExtra === undefined) delete process.env.PI_SUBAGENT_EXTRA_AGENT_DIRS; else process.env.PI_SUBAGENT_EXTRA_AGENT_DIRS = oldExtra;
@@ -472,28 +475,24 @@ test("splitter public preflight rejects effective intercom/extensions/source/mod
   }
 });
 
-test("actual pinned splitter preflight accepts only bundled project source and mandatory prompt runtime", async () => {
+test("actual pinned splitter public preflight returns a base digest and pins the runtime boundary", async () => {
   const f = fixture("actual-splitter-preflight");
-  const sessionId = "actual-splitter-preflight";
-  const ctx = { sessionManager: { getSessionId: () => sessionId } };
-  const oldExtra = process.env.PI_SUBAGENT_EXTRA_AGENT_DIRS;
-  const oldParent = process.env.PI_SUBAGENT_PARENT_SESSION;
+  const sessionId = "actual-splitter-preflight"; const ctx = { sessionManager: { getSessionId: () => sessionId } };
+  const oldExtra = process.env.PI_SUBAGENT_EXTRA_AGENT_DIRS; const oldParent = process.env.PI_SUBAGENT_PARENT_SESSION;
   try {
-    delete process.env.PI_SUBAGENT_EXTRA_AGENT_DIRS;
-    delete process.env.PI_SUBAGENT_PARENT_SESSION;
-    registerSplitterCapabilityCeiling(ctx);
-    const [capability, preflight] = await Promise.all([
-      loadPinnedPiSubagentsPublicApi("capability-ceiling") as Promise<any>,
-      loadPinnedPiSubagentsPublicApi("preflight") as Promise<any>,
-    ]);
-    const output = path.join(f.context.runtimeRoot, "actual-split.json");
+    delete process.env.PI_SUBAGENT_EXTRA_AGENT_DIRS; delete process.env.PI_SUBAGENT_PARENT_SESSION; registerSplitterCapabilityCeiling(ctx);
+    const [capability, preflight] = await Promise.all([loadPinnedPiSubagentsPublicApi("capability-ceiling") as Promise<any>, loadPinnedPiSubagentsPublicApi("preflight") as Promise<any>]);
     const agentFile = path.resolve(new URL("../.pi/agents/splitter.md", import.meta.url).pathname);
-    const input = { agent: "pi-workflow.splitter", task: "split", context: "fresh", cwd: process.cwd(), output, model: "codex2api/gpt-5.6-sol", thinking: "xhigh" };
-    const expected = { agentFile, cwd: process.cwd(), output, model: input.model, effort: input.thinking, trustedRuntimeExtensions: pinnedPiSubagentsRuntimeExtensionPaths(process.cwd()) };
-    assert.equal(await validateSplitterCapabilityPreflight(input, ctx, expected, {
-      resolveCurrentSubagentCapabilityCeiling: capability.resolveCurrentSubagentCapabilityCeiling,
-      resolveSubagentLaunchContract: preflight.resolveSubagentLaunchContract,
-    }), undefined);
+    const input = { requestId: "actual-request", ownerRunId: "actual-owner", nodeId: "actual-node", agent: "pi-workflow.splitter", task: "split", context: "fresh", cwd: process.cwd(), model: "codex2api/gpt-5.6-sol", thinking: "xhigh", timeoutMs: 30_000, artifacts: true, result: { kind: "structured", schema: { type: "object", additionalProperties: false } } };
+    const runtimeExtension = pinnedPiSubagentsRuntimeExtensionPaths(process.cwd());
+    assert.equal(runtimeExtension.length, 1);
+    const runtimeSource = fs.readFileSync(runtimeExtension[0], "utf8");
+    assert.match(runtimeSource, /CHILD_SUBAGENT_BOUNDARY_INSTRUCTIONS/);
+    assert.match(runtimeSource, /strict structured output contract/);
+    assert.match(runtimeSource, /STRUCTURED_OUTPUT_CAPTURE_ENV/);
+    const expected = { agentFile, cwd: process.cwd(), model: input.model, effort: input.thinking, trustedRuntimeExtensions: runtimeExtension };
+    const result = await validateSplitterCapabilityPreflight(input, ctx, expected, { resolveCurrentSubagentCapabilityCeiling: capability.resolveCurrentSubagentCapabilityCeiling, resolveSubagentLaunchContract: preflight.resolveSubagentLaunchContract });
+    assert.equal(result.ok, true, result.ok ? result.baseLaunchContractDigest : result.error); if (result.ok) assert.match(result.baseLaunchContractDigest, /^[0-9a-f]{64}$/);
   } finally {
     clearSplitterCapabilityCeiling(sessionId);
     if (oldExtra === undefined) delete process.env.PI_SUBAGENT_EXTRA_AGENT_DIRS; else process.env.PI_SUBAGENT_EXTRA_AGENT_DIRS = oldExtra;

@@ -181,11 +181,18 @@ export async function validateAdvisoryLaunchContract(input: any, ctx: any): Prom
 export interface SplitterLaunchExpectation {
   agentFile: string;
   cwd: string;
-  output: string;
   model: string;
   effort: string;
   trustedRuntimeExtensions?: readonly string[];
 }
+
+/**
+ * Digest returned by pi-subagents' public preflight. It binds the public base
+ * launch contract, not prompt text injected later by the pinned child runtime.
+ */
+export type SplitterBasePreflightResult =
+  | { ok: true; baseLaunchContractDigest: string }
+  | { ok: false; error: string };
 
 export interface SplitterPreflightApis {
   resolveCurrentSubagentCapabilityCeiling(sessionId: string): any;
@@ -194,58 +201,117 @@ export interface SplitterPreflightApis {
 
 async function splitterPreflightApis(): Promise<SplitterPreflightApis> {
   const [{ resolveCurrentSubagentCapabilityCeiling }, { resolveSubagentLaunchContract }] = await Promise.all([
-    importPiSubagentsApi("capability-ceiling"), importPiSubagentsApi("preflight"),
+    importPiSubagentsApi("capability-ceiling"),
+    importPiSubagentsApi("preflight"),
   ]);
   return { resolveCurrentSubagentCapabilityCeiling, resolveSubagentLaunchContract };
 }
 
-/** Public preflight seam for task-02; validates the actual resolved package child. */
-export async function validateSplitterCapabilityPreflight(input: any, ctx: any, expected: SplitterLaunchExpectation, apis?: SplitterPreflightApis): Promise<string | undefined> {
+/**
+ * Validate the actual structured DelegationRequest against pi-subagents' public
+ * base launch contract. The pinned runtime extension subsequently injects the
+ * deterministic child-boundary/structured-output prompt, so callers must not
+ * describe this base digest as a full executor-prompt attestation.
+ */
+export async function validateSplitterBasePreflight(
+  input: any,
+  ctx: any,
+  expected: SplitterLaunchExpectation,
+  apis?: SplitterPreflightApis,
+): Promise<SplitterBasePreflightResult> {
   const currentSessionId = sessionId(ctx);
-  if (!currentSessionId) return "无法验证 splitter launch contract:缺少 sessionId";
+  if (!currentSessionId) return { ok: false, error: "无法验证 splitter base launch contract:缺少 sessionId" };
+
   const { resolveCurrentSubagentCapabilityCeiling, resolveSubagentLaunchContract } = apis ?? await splitterPreflightApis();
   const capabilityCeiling = resolveCurrentSubagentCapabilityCeiling(currentSessionId);
   if (JSON.stringify(capabilityCeiling?.allowedTools) !== JSON.stringify([...SPLITTER_TOOLS].sort())
     || JSON.stringify(capabilityCeiling?.allowedAgents) !== JSON.stringify([...SPLITTER_AGENTS])
-    || capabilityCeiling?.denyExtensions !== true || !capabilityCeiling?.sources?.includes(SPLITTER_CEILING_SOURCE)) {
-    return "splitter dedicated capability ceiling 未生效";
+    || capabilityCeiling?.denyExtensions !== true
+    || !capabilityCeiling?.sources?.includes(SPLITTER_CEILING_SOURCE)) {
+    return { ok: false, error: "splitter dedicated capability ceiling 未生效" };
   }
-  if (input?.agent !== "pi-workflow.splitter" || input?.context !== "fresh"
+
+  const keys = Object.keys(input ?? {}).sort();
+  const allowed = ["agent", "artifacts", "context", "cwd", "model", "nodeId", "ownerRunId", "requestId", "result", "task", "thinking", "timeoutMs"].sort();
+  const schema = input?.result?.kind === "structured" && input.result.schema && typeof input.result.schema === "object" && !Array.isArray(input.result.schema)
+    ? input.result.schema
+    : undefined;
+  if (JSON.stringify(keys) !== JSON.stringify(allowed)
+    || input?.agent !== "pi-workflow.splitter"
+    || input?.context !== "fresh"
     || path.resolve(String(input?.cwd || "")) !== path.resolve(expected.cwd)
-    || path.resolve(String(input?.output || "")) !== path.resolve(expected.output)
-    || input?.model !== expected.model || input?.thinking !== expected.effort) {
-    return "splitter agent/model/effort/context/cwd/output envelope drift";
+    || input?.model !== expected.model
+    || input?.thinking !== expected.effort
+    || input?.artifacts !== true
+    || !schema
+    || typeof input?.task !== "string" || !input.task
+    || typeof input?.requestId !== "string" || !input.requestId
+    || typeof input?.ownerRunId !== "string" || !input.ownerRunId
+    || typeof input?.nodeId !== "string" || !input.nodeId
+    || !Number.isFinite(input?.timeoutMs) || input.timeoutMs <= 0) {
+    return { ok: false, error: "splitter actual DelegationRequest envelope drift" };
   }
+
   const result = await resolveSubagentLaunchContract({
-    agent: input.agent, cwd: input.cwd, task: typeof input.task === "string" ? input.task : undefined,
-    context: input.context, output: input.output, model: input.model, thinking: input.thinking, capabilityCeiling,
+    agent: input.agent,
+    cwd: input.cwd,
+    task: input.task,
+    context: input.context,
+    output: false,
+    outputSchema: schema,
+    model: input.model,
+    thinking: input.thinking,
+    artifacts: input.artifacts,
+    runId: input.requestId,
+    capabilityCeiling,
   });
-  if (!result.ok) return `splitter preflight 失败:${result.message}`;
+  if (!result.ok) return { ok: false, error: `splitter base preflight 失败:${result.message}` };
+
   const contract = result.contract;
   if (contract.agent.source !== "project" || path.resolve(contract.agent.filePath) !== path.resolve(expected.agentFile)) {
-    return `splitter agent source drift:${contract.agent.source} (${contract.agent.filePath})`;
+    return { ok: false, error: `splitter agent source drift:${contract.agent.source} (${contract.agent.filePath})` };
   }
   const effectiveModel = contract.model === `${expected.model}:${expected.effort}` ? expected.model : contract.model;
-  if (contract.context !== "fresh" || effectiveModel !== expected.model || contract.thinking !== expected.effort
-    || path.resolve(contract.roots.cwd) !== path.resolve(expected.cwd) || path.resolve(contract.roots.outputPath || "") !== path.resolve(expected.output)) {
-    return "splitter resolved model/effort/context/cwd/output drift";
+  if (contract.runId !== input.requestId
+    || contract.context !== "fresh"
+    || effectiveModel !== expected.model
+    || contract.thinking !== expected.effort
+    || path.resolve(contract.roots.cwd) !== path.resolve(expected.cwd)
+    || contract.roots.outputPath !== undefined) {
+    return { ok: false, error: "splitter resolved model/effort/context/cwd/output=false drift" };
   }
+
   const effective = contract.tools.effectiveAllowlist.filter((tool: string) => tool !== "structured_output").sort();
   const internal = contract.tools.internalTools ?? [];
-  const forbidden = [...contract.tools.effectiveAllowlist, ...internal].filter((tool: string) => ["intercom", "contact_supervisor", "subagent", "bash", "write", "edit"].includes(tool));
-  const auditTools = (contract.tools.capabilityAudit?.effectiveTools ?? []).filter((tool: string) => tool !== "structured_output").sort();
+  const forbidden = [...contract.tools.effectiveAllowlist, ...internal]
+    .filter((tool: string) => ["intercom", "contact_supervisor", "subagent", "bash", "write", "edit"].includes(tool));
+  const auditTools = (contract.tools.capabilityAudit?.effectiveTools ?? [])
+    .filter((tool: string) => tool !== "structured_output").sort();
   if (JSON.stringify(effective) !== JSON.stringify([...SPLITTER_TOOLS].sort())
     || JSON.stringify(auditTools) !== JSON.stringify([...SPLITTER_TOOLS].sort())
-    || internal.some((tool: string) => tool !== "structured_output") || forbidden.length > 0) {
-    return `splitter effective capability drift:${[...contract.tools.effectiveAllowlist, ...internal].join(",")}`;
+    || JSON.stringify(internal) !== JSON.stringify(["structured_output"])
+    || forbidden.length > 0) {
+    return { ok: false, error: `splitter effective capability drift:${[...contract.tools.effectiveAllowlist, ...internal].join(",")}` };
   }
+
   const trustedRuntimeExtensions = (expected.trustedRuntimeExtensions ?? pinnedPiSubagentsRuntimeExtensionPaths(expected.cwd))
     .map((file) => path.resolve(file)).sort();
   const actualRuntimeExtensions = (contract.tools.runtimeExtensions ?? []).map((file: string) => path.resolve(file)).sort();
-  if (!contract.tools.disableAmbientExtensions || contract.tools.capabilityAudit?.extensionsDenied !== true
+  if (trustedRuntimeExtensions.length !== 1
+    || !contract.tools.disableAmbientExtensions
+    || contract.tools.capabilityAudit?.extensionsDenied !== true
     || JSON.stringify(actualRuntimeExtensions) !== JSON.stringify(trustedRuntimeExtensions)
-    || contract.tools.configuredExtensions.length > 0 || contract.tools.toolExtensionPaths.length > 0 || contract.tools.effectiveMcpTools.length > 0) {
-    return "splitter extensions/MCP capability drift";
+    || contract.tools.configuredExtensions.length > 0
+    || contract.tools.toolExtensionPaths.length > 0
+    || contract.tools.effectiveMcpTools.length > 0) {
+    return { ok: false, error: "splitter pinned runtime extension/MCP capability drift" };
   }
-  return undefined;
+
+  if (typeof contract.launchContractDigest !== "string" || !/^[0-9a-f]{64}$/.test(contract.launchContractDigest)) {
+    return { ok: false, error: "splitter base launchContractDigest missing" };
+  }
+  return { ok: true, baseLaunchContractDigest: contract.launchContractDigest };
 }
+
+/** Compatibility alias for task-01 callers; result semantics are explicitly base-only. */
+export const validateSplitterCapabilityPreflight = validateSplitterBasePreflight;
