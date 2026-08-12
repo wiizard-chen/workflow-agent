@@ -6,4 +6,6 @@ export { cmdPaneBuild, cmdPaneStatus, cmdPaneClose, paneRuntimePreflight, parseE
 export { cmdPaneNext, cmdPaneReview, V2_REVIEW_CONTRACT_MARKER } from "./commands/manual-tasks.ts";
 export { cmdPaneSplit } from "./commands/autopilot-split.ts";
 export { cmdPrepare, prepareDelivery, prepareDeliveryManifest, deliveryManifestPath, readDeliveryManifest } from "./commands/prepare.ts";
+export { runToAttention, requestControl, continueAutopilot, controllerContext, type ControllerDeps, type ControllerResult } from "./autopilot-controller.ts";
+export { cmdWfGo, cmdWfPause, cmdWfStop, cmdWfContinue } from "./commands/autopilot.ts";
 export { cmdPaneVerify } from "./pane-config.ts";

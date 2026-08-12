@@ -87,10 +87,36 @@ function fixture(): { root: string; worktree: string; api: any; deps: PaneComman
     delay: async () => {},
     readRunState: () => undefined,
     lifecycleLease: async (_cwd, fn) => await fn(),
+    resolveAutopilot: (repo, epicId) => {
+      const runtimeRoot = path.join(root, ".pi-workflow-runtime", epicId);
+      return { repositoryRoot: repo, epicId, branch: `epic/${epicId}`, worktreeBase: root, worktreePath: worktree, runtimeRoot, statePath: path.join(runtimeRoot, "autopilot.json"), lockPath: path.join(runtimeRoot, "autopilot.lock") };
+    },
+    readAutopilot: () => undefined,
+    controllerLease: async (autopilotContext, fn) => { fs.mkdirSync(autopilotContext.runtimeRoot, { recursive: true }); return await fn(); },
   };
   return { root, worktree, api, deps, calls, repoCalls };
 }
 
+function installAutopilotArtifact(f: ReturnType<typeof fixture>, phase: string, options: { controllerLease?: PaneCommandDeps["controllerLease"]; reads?: () => any } = {}): void {
+  const runtimeRoot = path.join(f.root, ".pi-workflow-runtime", "epic-one");
+  fs.mkdirSync(runtimeRoot, { recursive: true });
+  fs.writeFileSync(path.join(runtimeRoot, "autopilot.json"), "authoritative artifact\n");
+  const auto = { repositoryRoot: path.join(f.root, "repo"), epicId: "epic-one", branch: "epic/epic-one", worktreeBase: f.root, worktreePath: f.worktree, runtimeRoot, statePath: path.join(runtimeRoot, "autopilot.json"), lockPath: path.join(runtimeRoot, "autopilot.lock") };
+  const state = { phase, revision: 9, ownerToken: "00000000-0000-4000-8000-000000000009" };
+  f.deps.resolveAutopilot = () => auto;
+  f.deps.readAutopilot = options.reads ?? (() => state as any);
+  f.deps.controllerLease = options.controllerLease ?? (async (_context, fn) => await fn());
+}
+
+function makePaneIdleAndClosable(f: ReturnType<typeof fixture>): void {
+  f.api.getProjectPaneStatus = async (options: any) => {
+    f.calls.push(["status", options]);
+    return { ok: true, data: {
+      state: "open", projectRoot: f.worktree, ownership: "verified", safeToClose: true, trust: "human-verification-required",
+      binding: { paneId: "pane-1", projectRoot: f.worktree }, runtime: { paneId: "pane-1", agentStatus: "idle", cwd: f.worktree },
+    } };
+  };
+}
 test("build validates preflight, opens one visible pane, checks status, and only displays ready child tasks", async () => {
   const f = fixture();
   try {
@@ -234,6 +260,79 @@ test("status reports worktree, branch, runtime, trust, ready tasks, and latest r
   }
 });
 
+test("autopilot close rejects non-complete phases even when terminal run and pane are idle", async () => {
+  for (const phase of ["running", "prepared-awaiting-go", "awaiting-human"] as const) {
+    const f = fixture();
+    try {
+      makePaneIdleAndClosable(f); installAutopilotArtifact(f, phase);
+      const results = await cmdPaneClose(context(f.root).ctx, "epic-one", f.deps);
+      assert.equal(results[0].ok, false, phase); assert.match(results[0].error ?? "", /requires complete-awaiting-close/);
+      assert.equal(f.calls.some(([name]) => name === "status" || name === "close"), false);
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }
+});
+
+test("autopilot close accepts exact complete state under controller then pane lease", async () => {
+  const f = fixture(); const order: string[] = [];
+  try {
+    makePaneIdleAndClosable(f);
+    const lifecycle = f.deps.lifecycleLease; f.deps.lifecycleLease = async (cwd, fn) => { order.push("pane"); return lifecycle(cwd, fn); };
+    installAutopilotArtifact(f, "complete-awaiting-close", { controllerLease: async (_context, fn) => { order.push("controller"); return await fn(); } });
+    const results = await cmdPaneClose(context(f.root).ctx, "epic-one", f.deps);
+    assert.equal(results[0].ok, true, results[0].error); assert.deepEqual(order, ["controller", "pane"]);
+    assert.deepEqual(f.calls.at(-1), ["close", { cwd: f.worktree, requireIdle: true }]);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("autopilot close rejects held controller lease, unreadable artifact, and phase race without pane mutation", async () => {
+  for (const mode of ["held", "unreadable", "race"] as const) {
+    const f = fixture(); let reads = 0;
+    try {
+      makePaneIdleAndClosable(f);
+      if (mode === "held") installAutopilotArtifact(f, "complete-awaiting-close", { controllerLease: async () => { throw new Error("controller run already leased"); } });
+      else if (mode === "unreadable") installAutopilotArtifact(f, "complete-awaiting-close", { reads: () => { throw new Error("autopilot JSON malformed"); } });
+      else installAutopilotArtifact(f, "complete-awaiting-close", { reads: () => ({ phase: ++reads < 3 ? "complete-awaiting-close" : "running", revision: reads < 3 ? 9 : 10, ownerToken: "00000000-0000-4000-8000-000000000009" }) as any });
+      const results = await cmdPaneClose(context(f.root).ctx, "epic-one", f.deps);
+      assert.equal(results[0].ok, false, mode);
+      assert.match(results[0].error ?? "", mode === "held" ? /already leased/ : mode === "unreadable" ? /malformed/ : /phase changed/);
+      assert.equal(f.calls.some(([name]) => name === "close"), false, mode);
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }
+});
+
+test("legacy close rejects autopilot publication racing pane lifecycle/pre-close reads", async () => {
+  for (const mode of ["pane-lease-running", "pane-lease-malformed", "after-status-running", "after-status-malformed"] as const) {
+    const f = fixture();
+    try {
+      makePaneIdleAndClosable(f);
+      const statePath = path.join(f.root, ".pi-workflow-runtime", "epic-one", "autopilot.json");
+      const publish = (): void => fs.writeFileSync(statePath, mode.endsWith("malformed") ? "{malformed\n" : '{"phase":"running"}\n');
+      if (mode.startsWith("pane-lease")) {
+        f.deps.lifecycleLease = async (_cwd, fn) => { publish(); return await fn(); };
+      } else {
+        const getStatus = f.api.getProjectPaneStatus;
+        f.api.getProjectPaneStatus = async (options: any) => { const result = await getStatus(options); publish(); return result; };
+      }
+      const results = await cmdPaneClose(context(f.root).ctx, "epic-one", f.deps);
+      assert.equal(results[0].ok, false, mode);
+      assert.match(results[0].error ?? "", /artifact appeared/);
+      assert.equal(f.calls.filter(([name]) => name === "close").length, 0, mode);
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }
+});
+
+test("legacy close without autopilot artifact remains accepted", async () => {
+  const f = fixture(); const order: string[] = [];
+  try {
+    makePaneIdleAndClosable(f);
+    const controller = f.deps.controllerLease!; f.deps.controllerLease = async (autopilotContext, fn) => { order.push("controller"); return controller(autopilotContext, fn); };
+    const lifecycle = f.deps.lifecycleLease; f.deps.lifecycleLease = async (cwd, fn) => { order.push("pane"); return lifecycle(cwd, fn); };
+    const statePath = path.join(f.root, ".pi-workflow-runtime", "epic-one", "autopilot.json");
+    const results = await cmdPaneClose(context(f.root).ctx, "epic-one", f.deps);
+    assert.equal(results[0].ok, true, results[0].error); assert.equal(f.calls.some(([name]) => name === "close"), true);
+    assert.deepEqual(order, ["controller", "pane"]); assert.equal(fs.existsSync(statePath), false);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
 test("close rejects running/paused/partial/integration blockers before public pane idle status", async () => {
   for (const status of ["running", "paused", "awaiting-integration", "partial-cleanup", "integration-failed"] as const) {
     const f = fixture();

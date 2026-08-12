@@ -57,6 +57,7 @@ export interface AutopilotControl {
 
 export interface AutopilotAttempt {
   runToAttentionId: string;
+  previousControllerAttemptId?: string;
   controllerAttempt: number;
   currentTaskId?: string;
   devAttempt: number;
@@ -64,6 +65,8 @@ export interface AutopilotAttempt {
   repairCount: number;
   transientRetryCount: number;
   issueFingerprint?: string;
+  consecutiveFingerprint?: string;
+  consecutiveCount?: number;
 }
 
 export interface AutopilotFinalEvidence {
@@ -373,12 +376,18 @@ export function validateAutopilotState(value: unknown, context: AutopilotContext
   let attempt: AutopilotAttempt | undefined;
   if (value.attempt !== undefined) {
     const a = value.attempt;
-    if (!isRecord(a) || Object.keys(a).some((key) => !["runToAttentionId", "controllerAttempt", "currentTaskId", "devAttempt", "reviewAttempt", "repairCount", "transientRetryCount", "issueFingerprint"].includes(key))
-      || !nonempty(a.runToAttentionId, 256) || !Number.isInteger(a.controllerAttempt) || Number(a.controllerAttempt) < 1
+    if (!isRecord(a) || Object.keys(a).some((key) => !["runToAttentionId", "previousControllerAttemptId", "controllerAttempt", "currentTaskId", "devAttempt", "reviewAttempt", "repairCount", "transientRetryCount", "issueFingerprint", "consecutiveFingerprint", "consecutiveCount"].includes(key))
+      || !nonempty(a.runToAttentionId, 256) || (a.previousControllerAttemptId !== undefined && (!nonempty(a.previousControllerAttemptId, 256) || a.previousControllerAttemptId === a.runToAttentionId)) || !Number.isInteger(a.controllerAttempt) || Number(a.controllerAttempt) < 1
       || !Number.isInteger(a.devAttempt) || Number(a.devAttempt) < 0 || !Number.isInteger(a.reviewAttempt) || Number(a.reviewAttempt) < 0
       || !Number.isInteger(a.repairCount) || Number(a.repairCount) < 0 || Number(a.repairCount) > 3
       || !Number.isInteger(a.transientRetryCount) || Number(a.transientRetryCount) < 0 || Number(a.transientRetryCount) > 2
-      || (a.currentTaskId !== undefined && !nonempty(a.currentTaskId, 256)) || (a.issueFingerprint !== undefined && !isSha(a.issueFingerprint, 64))) {
+      || (a.currentTaskId !== undefined && !nonempty(a.currentTaskId, 256))
+      || (a.issueFingerprint !== undefined && !isSha(a.issueFingerprint, 64))
+      || (a.consecutiveFingerprint !== undefined && !isSha(a.consecutiveFingerprint, 64))
+      || (a.consecutiveCount !== undefined && (!Number.isInteger(a.consecutiveCount) || Number(a.consecutiveCount) < 1 || Number(a.consecutiveCount) > 50))
+      || ((a.consecutiveFingerprint === undefined) !== (a.consecutiveCount === undefined))
+      || (a.issueFingerprint !== undefined && (a.consecutiveFingerprint === undefined || a.issueFingerprint !== a.consecutiveFingerprint))
+      || (a.issueFingerprint === undefined && a.consecutiveFingerprint !== undefined)) {
       throw new AutopilotStateError("INVALID_STATE", "attempt/budget shape 无效");
     }
     attempt = a as unknown as AutopilotAttempt;
@@ -428,7 +437,7 @@ export function validateAutopilotState(value: unknown, context: AutopilotContext
 function assertContext(context: AutopilotContext): void {
   const resolved = resolveAutopilotContext(context.repositoryRoot, context.epicId, { worktreeRoot: context.worktreeBase });
   for (const key of ["repositoryRoot", "epicId", "branch", "worktreeBase", "worktreePath", "runtimeRoot", "statePath", "lockPath"] as const) {
-    if (resolved[key] !== context[key]) throw new AutopilotStateError("FOREIGN_CONTEXT", `autopilot context drift:${key}`);
+    if (resolved[key] !== context[key] && !(key === "lockPath" && path.dirname(context[key]) === context.runtimeRoot && path.basename(context[key]) === "controller-run.lock")) throw new AutopilotStateError("FOREIGN_CONTEXT", `autopilot context drift:${key}`);
   }
   if (canonicalFuture(context.runtimeRoot) !== path.resolve(context.runtimeRoot) || pathWithin(context.runtimeRoot, context.repositoryRoot)) throw new AutopilotStateError("NON_EXTERNAL_RUNTIME", "autopilot runtime layout 无效");
 }
@@ -545,21 +554,30 @@ export function freshResumedAutopilotAttempt(previous: AutopilotAttempt, policy:
   }
   return {
     runToAttentionId: policy.runToAttentionId,
+    previousControllerAttemptId: previous.runToAttentionId,
     controllerAttempt: previous.controllerAttempt + 1,
     ...(policy.currentTask === "preserve" && previous.currentTaskId ? { currentTaskId: previous.currentTaskId } : {}),
     devAttempt: 0,
     reviewAttempt: 0,
     repairCount: policy.repairCount === "preserve" ? previous.repairCount : 0,
     transientRetryCount: 0,
+    ...(policy.currentTask === "preserve" && previous.issueFingerprint && previous.consecutiveFingerprint && previous.consecutiveCount
+      ? { issueFingerprint: previous.issueFingerprint, consecutiveFingerprint: previous.consecutiveFingerprint, consecutiveCount: previous.consecutiveCount }
+      : {}),
   };
 }
 
 function isFreshResumedAttempt(previous: AutopilotAttempt, next: AutopilotAttempt): boolean {
   return next.runToAttentionId !== previous.runToAttentionId
+    && next.previousControllerAttemptId === previous.runToAttentionId
     && next.controllerAttempt === previous.controllerAttempt + 1
     && next.devAttempt === 0 && next.reviewAttempt === 0 && next.transientRetryCount === 0
-    && next.issueFingerprint === undefined
     && (next.currentTaskId === previous.currentTaskId || next.currentTaskId === undefined)
+    && (next.currentTaskId === previous.currentTaskId
+      ? next.issueFingerprint === previous.issueFingerprint
+        && next.consecutiveFingerprint === previous.consecutiveFingerprint
+        && next.consecutiveCount === previous.consecutiveCount
+      : next.issueFingerprint === undefined && next.consecutiveFingerprint === undefined && next.consecutiveCount === undefined)
     && (next.repairCount === previous.repairCount || next.repairCount === 0);
 }
 
@@ -570,10 +588,25 @@ export function isLegalAutopilotTransition(from: AutopilotPhase, to: AutopilotPh
   if (from === "running") return ["running", "awaiting-human", "complete-awaiting-close"].includes(to);
   return ["planning-awaiting-split", "prepared-awaiting-go", "running", "awaiting-human"].includes(to);
 }
+function evidencePrefixMatches(previous: AutopilotEvidenceRef[], next: AutopilotEvidenceRef[]): boolean {
+  return next.length >= previous.length && previous.every((item, index) => JSON.stringify(item) === JSON.stringify(next[index]));
+}
+
 function assertCoherentTransition(current: AutopilotState, next: AutopilotState): void {
+  if (current.phase === "running" && next.phase === "running" && current.attempt && next.attempt) {
+    if (current.attempt.runToAttentionId !== next.attempt.runToAttentionId
+      || current.attempt.previousControllerAttemptId !== next.attempt.previousControllerAttemptId
+      || current.attempt.controllerAttempt !== next.attempt.controllerAttempt) {
+      throw new AutopilotStateError("ILLEGAL_TRANSITION", "running → running 不得改变 controller attempt identity");
+    }
+  }
   if (next.phase === "awaiting-human") {
     const expected = current.phase === "awaiting-human" ? current.suspendedPhase : current.phase;
     if (next.suspendedPhase !== expected) throw new AutopilotStateError("ILLEGAL_TRANSITION", `attention suspendedPhase 必须保持 ${expected}`);
+    if (current.phase === "awaiting-human" && current.attention && next.attention
+      && !evidencePrefixMatches(current.attention.evidence, next.attention.evidence)) {
+      throw new AutopilotStateError("ILLEGAL_TRANSITION", "awaiting-human attention evidence 必须 append-only，禁止删除、重排或替换");
+    }
     return;
   }
   if (current.phase === "awaiting-human") {
@@ -652,6 +685,11 @@ export function withAutopilotStateLock<T>(context: AutopilotContext, fn: () => T
   let fd: number | undefined;
   let acquired = false;
   let owned: fs.Stats | undefined;
+  const cleanup = (): void => {
+    if (fd !== undefined) { fs.closeSync(fd); fd = undefined; }
+    fs.rmSync(candidate, { force: true });
+    if (acquired && owned) removeOwnedLock(context, owned, record.token);
+  };
   try {
     fd = fs.openSync(candidate, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
     fs.writeFileSync(fd, `${JSON.stringify(record)}\n`);
@@ -671,11 +709,15 @@ export function withAutopilotStateLock<T>(context: AutopilotContext, fn: () => T
     }
     if (!acquired) throw new AutopilotStateError("LOCKED", `autopilot state 已锁定:${context.lockPath}`);
     fs.unlinkSync(candidate);
-    return fn();
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
-    fs.rmSync(candidate, { force: true });
-    if (acquired && owned) removeOwnedLock(context, owned, record.token);
+    const result = fn();
+    if (result && typeof (result as any).then === "function") {
+      return (result as any).finally(cleanup) as T;
+    }
+    cleanup();
+    return result;
+  } catch (error) {
+    cleanup();
+    throw error;
   }
 }
 function fsyncDirectory(dir: string): void {
@@ -691,6 +733,9 @@ function fsyncDirectory(dir: string): void {
   } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
+export function withAutopilotControllerLease<T>(context: AutopilotContext, fn: () => T): T {
+  return withAutopilotStateLock({ ...context, lockPath: path.join(context.runtimeRoot, "controller-run.lock") }, fn);
+}
 export function writeAutopilotState(context: AutopilotContext, state: AutopilotState, options: AutopilotAuthorityOptions = {}): void {
   withAutopilotStateLock(context, () => {
     validateAutopilotState(state, context);

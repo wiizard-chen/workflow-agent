@@ -269,6 +269,54 @@ test("lock cleanup is inode/token-bound and never removes a replacement owner", 
   } finally { cleanup(f); }
 });
 
+test("controller/state lease holds across async work, preserves results/errors, rejects live/symlink locks, reclaims stale, and keeps replacement owner", async () => {
+  const f = fixture("async-controller-lease");
+  const controller = { ...f.context, lockPath: path.join(f.context.runtimeRoot, "controller-run.lock") };
+  try {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const held = withAutopilotStateLock(controller, async () => { await gate; return "async-result"; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(fs.existsSync(controller.lockPath));
+    assert.throws(() => withAutopilotStateLock(controller, () => undefined), (error: any) => error.code === "LOCKED" && /live pid/.test(error.message));
+    release();
+    assert.equal(await held, "async-result");
+    assert.equal(fs.existsSync(controller.lockPath), false);
+
+    await assert.rejects(withAutopilotStateLock(controller, async () => { throw new Error("async boom"); }), /async boom/);
+    assert.equal(fs.existsSync(controller.lockPath), false);
+
+    fs.writeFileSync(controller.lockPath, `${JSON.stringify({ schemaVersion: 1, pid: 2147483647, token: randomUUID(), runtimeRoot: controller.runtimeRoot, statePath: controller.statePath, lockPath: controller.lockPath, createdAt: new Date().toISOString() })}\n`);
+    assert.equal(withAutopilotStateLock(controller, () => "stale-reclaimed"), "stale-reclaimed");
+    assert.equal(fs.existsSync(controller.lockPath), false);
+
+    const target = path.join(f.context.runtimeRoot, "lock-target"); fs.writeFileSync(target, "target\n"); fs.symlinkSync(target, controller.lockPath);
+    assert.throws(() => withAutopilotStateLock(controller, () => undefined), (error: any) => error.code === "LOCKED");
+    assert.ok(fs.lstatSync(controller.lockPath).isSymbolicLink()); fs.unlinkSync(controller.lockPath);
+
+    const replacement = { schemaVersion: 1, pid: process.pid, token: randomUUID(), runtimeRoot: controller.runtimeRoot, statePath: controller.statePath, lockPath: controller.lockPath, createdAt: new Date().toISOString() };
+    withAutopilotStateLock(controller, () => { fs.unlinkSync(controller.lockPath); fs.writeFileSync(controller.lockPath, `${JSON.stringify(replacement)}\n`); });
+    assert.deepEqual(JSON.parse(fs.readFileSync(controller.lockPath, "utf8")), replacement);
+  } finally { cleanup(f); }
+});
+
+test("attempt validation supports legacy states and requires coherent current task/fingerprint history", () => {
+  const f = fixture("fingerprint-compatibility");
+  try {
+    const legacy = running(prepared(f.state, f.context));
+    assert.equal(validateAutopilotState(legacy, f.context).attempt?.consecutiveFingerprint, undefined);
+    const fingerprint = "a".repeat(64);
+    const current = { ...legacy, attempt: { ...legacy.attempt!, currentTaskId: "task-1", issueFingerprint: fingerprint, consecutiveFingerprint: fingerprint, consecutiveCount: 2 } };
+    assert.equal(validateAutopilotState(current, f.context).attempt?.consecutiveCount, 2);
+    const resumed = freshResumedAutopilotAttempt(current.attempt, { runToAttentionId: "fresh-fingerprint", currentTask: "preserve", repairCount: "preserve" });
+    assert.equal(resumed.issueFingerprint, fingerprint);
+    assert.equal(resumed.consecutiveCount, 2);
+    assert.throws(() => validateAutopilotState({ ...legacy, attempt: { ...legacy.attempt!, currentTaskId: "", issueFingerprint: fingerprint, consecutiveFingerprint: fingerprint, consecutiveCount: 2 } }, f.context), /attempt\/budget/);
+    assert.throws(() => validateAutopilotState({ ...legacy, attempt: { ...legacy.attempt!, issueFingerprint: fingerprint } }, f.context), /attempt\/budget/);
+    assert.throws(() => validateAutopilotState({ ...legacy, attempt: { ...legacy.attempt!, consecutiveFingerprint: fingerprint, consecutiveCount: 0 } }, f.context), /attempt\/budget/);
+  } finally { cleanup(f); }
+});
+
 test("running restart distinguishes safe terminal statuses from dangerous unresolved pane states", () => {
   const f = fixture();
   try {
@@ -299,11 +347,31 @@ test("awaiting-human persists suspended phase and cannot reset a bound running d
     const unchanged = nextAutopilotState(attention, { phase: "running", suspendedPhase: undefined, attention: undefined, control: undefined });
     assert.throws(() => writeState(f.context, unchanged), /fresh controller attempt/);
     const resumedAttempt = freshResumedAutopilotAttempt(attention.attempt!, { runToAttentionId: "rta-resumed", currentTask: "preserve", repairCount: "preserve" });
-    assert.deepEqual(resumedAttempt, { ...attention.attempt, runToAttentionId: "rta-resumed", controllerAttempt: 2, devAttempt: 0, reviewAttempt: 0, transientRetryCount: 0 });
+    assert.deepEqual(resumedAttempt, { ...attention.attempt, runToAttentionId: "rta-resumed", previousControllerAttemptId: attention.attempt!.runToAttentionId, controllerAttempt: 2, devAttempt: 0, reviewAttempt: 0, transientRetryCount: 0 });
     const resumed = nextAutopilotState(attention, { phase: "running", suspendedPhase: undefined, attention: undefined, control: undefined, attempt: resumedAttempt });
     writeState(f.context, resumed);
     assert.equal(readState(f.context)?.phase, "running");
     assert.throws(() => freshResumedAutopilotAttempt(attention.attempt!, { runToAttentionId: attention.attempt!.runToAttentionId, currentTask: "clear", repairCount: "reset" }), /新的 runToAttentionId/);
+  } finally { cleanup(f); }
+});
+
+test("running identity is stable and awaiting-human attention evidence is append-only", () => {
+  const f = fixture("transition-hardening");
+  try {
+    writeState(f.context, f.state);
+    const p = prepared(f.state, f.context); writeState(f.context, p);
+    const r = running(p); writeState(f.context, r);
+    const changedIdentity = nextAutopilotState(r, { attempt: { ...r.attempt!, runToAttentionId: "arbitrary-retry", previousControllerAttemptId: r.attempt!.runToAttentionId, controllerAttempt: 2 } });
+    assert.throws(() => writeState(f.context, changedIdentity), /不得改变 controller attempt identity/);
+    const first = awaiting(r); writeState(f.context, first);
+    const appended = nextAutopilotState(first, { attention: { ...first.attention!, evidence: [...first.attention!.evidence, { kind: "decision-attempt", runId: "d1" }] } });
+    writeState(f.context, appended);
+    const removed = nextAutopilotState(appended, { attention: { ...appended.attention!, evidence: [appended.attention!.evidence[1]] } });
+    assert.throws(() => writeState(f.context, removed), /append-only/);
+    const reordered = nextAutopilotState(appended, { attention: { ...appended.attention!, evidence: [...appended.attention!.evidence].reverse() } });
+    assert.throws(() => writeState(f.context, reordered), /append-only/);
+    const replaced = nextAutopilotState(appended, { attention: { ...appended.attention!, evidence: [{ kind: "replacement" }, appended.attention!.evidence[1]] } });
+    assert.throws(() => writeState(f.context, replaced), /append-only/);
   } finally { cleanup(f); }
 });
 

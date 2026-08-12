@@ -11,7 +11,7 @@ import { readDeliveryManifest, readDeliveryManifestSnapshot, readDeliveryBinding
 import { sha256File, listAllStates } from "../runtime.ts";
 import { reqPath, type WorkflowState } from "../../lib.ts";
 import {
-  createAutopilotState, readAutopilotState, resolveAutopilotContext, writeAutopilotState,
+  createAutopilotState, readAutopilotState, resolveAutopilotContext, writeAutopilotState, withAutopilotControllerLease,
   type AutopilotContext, type AutopilotState,
 } from "../autopilot-state.ts";
 
@@ -63,6 +63,7 @@ export interface PaneCommandDeps {
   resolveAutopilot?(repo: string, epicId: string): AutopilotContext;
   readAutopilot?(context: AutopilotContext): AutopilotState | undefined;
   writeAutopilot?(context: AutopilotContext, state: AutopilotState): void;
+  controllerLease?<T>(context: AutopilotContext, fn: () => Promise<T> | T): Promise<T>;
   sha256?(file: string): string | undefined;
 }
 
@@ -93,6 +94,10 @@ export interface EpicPaneCommandResult {
   deliverySplitSha256?: string;
   deliveryClosedTaskCount?: number;
   deliveryTotalTaskCount?: number;
+  autopilotPhase?: string;
+  autopilotCurrentTaskId?: string;
+  autopilotReason?: string;
+  autopilotNextAction?: string;
 }
 
 const defaultDeps: PaneCommandDeps = {
@@ -141,6 +146,7 @@ const defaultDeps: PaneCommandDeps = {
   resolveAutopilot: (repo, epicId) => resolveAutopilotContext(repo, epicId),
   readAutopilot: (context) => readAutopilotState(context),
   writeAutopilot: (context, state) => writeAutopilotState(context, state),
+  controllerLease: async (context, fn) => await withAutopilotControllerLease(context, fn),
   sha256: (file) => sha256File(file),
 };
 
@@ -584,6 +590,9 @@ async function statusForEpic(repo: string, epicId: string, api: PaneApi, deps: P
     throw new Error(`delivery worktree identity drift:expected=${layout.worktreePath}/${layout.branch},actual=${worktree.path}/${worktree.branch}`);
   }
   const delivery = snapshot ? inspectDelivery(deps, layout, snapshot, children, worktree?.head, binding) : undefined;
+  const autopilotContext = fs.existsSync(repositoryRoot) ? deps.resolveAutopilot?.(repositoryRoot, epicId) : undefined;
+  const autopilot = autopilotContext && deps.readAutopilot?.(autopilotContext);
+  const nextAction = autopilot ? (await import("../wf-guide.ts")).formatAutopilotNextAction(autopilot) : undefined;
   const tasks = readyForEpic(deps, repositoryRoot, epicId);
   const deliveryLines = delivery ? [
     `  delivery:${delivery.manifest.status} baseline=${delivery.manifest.baselineHead}`,
@@ -593,7 +602,8 @@ async function statusForEpic(repo: string, epicId: string, api: PaneApi, deps: P
     return {
       epicId, ok: true, paneState: "absent", branch: layout.branch, worktreePath: layout.worktreePath,
       readyTaskIds: tasks.map((task) => task.id),
-      summary: [`○ ${epicId} ${epic.title}`, `  worktree:absent (${layout.worktreePath})`, `  branch:${layout.branch}`, `  pane:absent`, ...deliveryLines, ...readyLines(tasks)].join("\n"),
+      ...(autopilot ? { autopilotPhase: autopilot.phase, autopilotCurrentTaskId: autopilot.attempt?.currentTaskId, autopilotReason: autopilot.attention?.reason, autopilotNextAction: nextAction } : {}),
+      summary: [`○ ${epicId} ${epic.title}`, `  worktree:absent (${layout.worktreePath})`, `  branch:${layout.branch}`, `  pane:absent`, ...(nextAction ? [nextAction] : []), ...deliveryLines, ...readyLines(tasks)].join("\n"),
       ...(delivery ? {
         deliveryStatus: delivery.manifest.status,
         deliveryBaseline: delivery.manifest.baselineHead,
@@ -616,7 +626,9 @@ async function statusForEpic(repo: string, epicId: string, api: PaneApi, deps: P
     : "  receipt:(none)";
   return {
     epicId, ok: true, paneState: status.data.state, branch: layout.branch, worktreePath: layout.worktreePath,
-    agentStatus: status.data.runtime?.agentStatus, trust: status.data.trust, readyTaskIds: tasks.map((task) => task.id),
+    agentStatus: status.data.runtime?.agentStatus, trust: status.data.trust,
+    readyTaskIds: tasks.map((task) => task.id),
+    ...(autopilot ? { autopilotPhase: autopilot.phase, autopilotCurrentTaskId: autopilot.attempt?.currentTaskId, autopilotReason: autopilot.attention?.reason, autopilotNextAction: nextAction } : {}),
     runId: run?.runId, runTaskId: run?.taskId, runKind: run?.kind, runStatus: run?.status, runAgent: run?.agent, runArtifactDir: run?.artifactDir,
     receiptStatus: receipt?.status, receiptChildRunId: receipt?.childRunId, receiptModel: receipt?.model, receiptTurns: receipt?.turns,
     ...(delivery ? {
@@ -633,6 +645,7 @@ async function statusForEpic(repo: string, epicId: string, api: PaneApi, deps: P
       `  branch:${layout.branch}`,
       `  pane:${status.data.state} ownership=${status.data.ownership} safeToClose=${status.data.safeToClose} agent=${status.data.runtime?.agentStatus ?? "unknown"}`,
       `  trust:${status.data.trust}`,
+      ...(nextAction ? [nextAction] : []),
       runLine,
       receiptLine,
       ...deliveryLines,
@@ -660,6 +673,27 @@ export async function cmdPaneStatus(ctx: ExtensionCommandContext, args: string, 
   return results;
 }
 
+function inspectAutopilotArtifact(statePath: string): "absent" | "present" {
+  const resolved = path.resolve(statePath);
+  const parent = path.dirname(resolved);
+  let parentStat: fs.Stats;
+  try { parentStat = fs.lstatSync(parent); }
+  catch (error) { throw new Error(`autopilot state parent unavailable or unsafe:${parent}:${(error as Error).message}`); }
+  if (parentStat.isSymbolicLink() || !parentStat.isDirectory() || fs.realpathSync(parent) !== parent) {
+    throw new Error(`autopilot state parent must be canonical no-follow directory:${parent}`);
+  }
+  let stateStat: fs.Stats;
+  try { stateStat = fs.lstatSync(resolved); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
+    throw error;
+  }
+  if (stateStat.isSymbolicLink() || !stateStat.isFile() || fs.realpathSync(resolved) !== resolved) {
+    throw new Error(`autopilot state must be canonical no-follow regular file:${resolved}`);
+  }
+  return "present";
+}
+
 export async function cmdPaneClose(ctx: ExtensionCommandContext, args: string, overrides: Partial<PaneCommandDeps> = {}): Promise<EpicPaneCommandResult[]> {
   const epicIds = parseEpicIds(args);
   if (epicIds.length === 0) {
@@ -678,23 +712,72 @@ export async function cmdPaneClose(ctx: ExtensionCommandContext, args: string, o
       const epic = requireEpic(deps, repositoryRoot, epicId, true);
       const owned = deps.listWorktrees(repositoryRoot).find((record) => record.owned && record.epicId === epicId);
       if (!owned || !fs.existsSync(layout.worktreePath)) throw new Error(`owned epic worktree 不存在:${layout.worktreePath}`);
-      const closeReceipt = await deps.lifecycleLease(layout.worktreePath, async () => {
+      const autopilotStatePath = path.join(layout.worktreeBase, ".pi-workflow-runtime", epicId, "autopilot.json");
+      const autopilotContext = deps.resolveAutopilot?.(repositoryRoot, epicId);
+      if (!autopilotContext || path.resolve(autopilotContext.statePath) !== path.resolve(autopilotStatePath)
+        || autopilotContext.repositoryRoot !== repositoryRoot || autopilotContext.epicId !== epicId
+        || path.resolve(autopilotContext.worktreePath) !== path.resolve(layout.worktreePath)
+        || !deps.readAutopilot || !deps.controllerLease) throw new Error("autopilot close authority unavailable or context drifted");
+      const closePane = async (expected?: { revision: number; ownerToken: string }) => deps.lifecycleLease(layout.worktreePath, async () => {
+        const requireLegacyAbsence = (): void => {
+          if (!expected && inspectAutopilotArtifact(autopilotContext.statePath) !== "absent") {
+            throw new Error("autopilot artifact appeared during legacy pane close; refusing raced close");
+          }
+        };
+        // The controller lease is already held. For legacy close, confirm absence
+        // as soon as the pane lease is acquired and after every pre-close read.
+        requireLegacyAbsence();
         const run = deps.readRunState(layout.worktreePath);
+        requireLegacyAbsence();
         if (paneRunBlocksClose(run)) {
           throw new Error(`active run 阻止 pane close:run=${run!.runId},task=${run!.taskId},kind=${run!.kind},status=${run!.status},artifact=${run!.artifactDir}`);
         }
+        if (expected) {
+          // Lock order is controller lease -> pane lifecycle lease. Controller role
+          // boundaries never acquire the controller lease while holding the pane lease.
+          // Re-read immediately before each pane mutation boundary.
+          const authoritative = deps.readAutopilot!(autopilotContext);
+          if (!authoritative || authoritative.phase !== "complete-awaiting-close"
+            || authoritative.revision !== expected.revision || authoritative.ownerToken !== expected.ownerToken) {
+            throw new Error(`autopilot close authority drift; requires exact complete-awaiting-close state`);
+          }
+        }
         const before = await api.getProjectPaneStatus({ cwd: layout.worktreePath });
+        requireLegacyAbsence();
         if (!before?.ok) throw new Error(publicError(before));
         if (before.data.state !== "open" || before.data.ownership !== "verified" || before.data.safeToClose !== true || before.data.runtime?.agentStatus !== "idle") {
           throw new Error(`pane close precondition 失败:state=${before.data.state},ownership=${before.data.ownership},safeToClose=${before.data.safeToClose},agent=${before.data.runtime?.agentStatus ?? "unknown"}`);
         }
         const paneId = assertPaneIdentity(before.data, layout.worktreePath);
+        if (expected) {
+          const immediatelyBeforeClose = deps.readAutopilot!(autopilotContext);
+          if (!immediatelyBeforeClose || immediatelyBeforeClose.phase !== "complete-awaiting-close"
+            || immediatelyBeforeClose.revision !== expected.revision || immediatelyBeforeClose.ownerToken !== expected.ownerToken) {
+            throw new Error("autopilot phase changed before pane close; refusing raced close");
+          }
+        } else {
+          // This is the final absence check immediately before the API mutation.
+          requireLegacyAbsence();
+        }
         const closed = await api.closeProjectPane({ cwd: layout.worktreePath, requireIdle: true });
         if (!closed?.ok) throw new Error(publicError(closed));
         if (closed.data?.disposition !== "closed" || closed.data?.binding?.paneId !== paneId) {
           throw new Error(`pane close postcondition 失败:disposition=${closed.data?.disposition ?? "missing"},pane=${closed.data?.binding?.paneId ?? "missing"}`);
         }
         return closed;
+      });
+      const closeReceipt = await deps.controllerLease(autopilotContext, async () => {
+        const artifact = inspectAutopilotArtifact(autopilotContext.statePath);
+        if (artifact === "absent") {
+          // Legacy E17/E40 compatibility is permitted only while exact absence
+          // remains stable under controller -> pane lease coordination.
+          return closePane();
+        }
+        const authoritative = deps.readAutopilot!(autopilotContext);
+        if (!authoritative || authoritative.phase !== "complete-awaiting-close") {
+          throw new Error(`autopilot phase ${authoritative?.phase ?? "missing"} forbids pane close; requires complete-awaiting-close`);
+        }
+        return closePane({ revision: authoritative.revision, ownerToken: authoritative.ownerToken });
       });
       results.push({
         epicId, ok: true, paneState: "closed", branch: layout.branch, worktreePath: layout.worktreePath,

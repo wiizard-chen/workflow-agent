@@ -12,6 +12,7 @@ import {
   cmdPrd, cmdResearch, cmdOracle, cmdResume, cmdStatus, cmdTask, cmdVerify,
   cmdPaneBuild, cmdPaneStatus, cmdPaneClose, cmdPaneNext, cmdPaneReview, cmdPaneVerify, cmdPaneSplit,
   cmdPrepare,
+  cmdWfGo, cmdWfPause, cmdWfStop, cmdWfContinue,
   confirmAndSaveSuggestedVerifyCommand,
 } from "./commands.ts";
 import {
@@ -270,9 +271,9 @@ export default function workflowExtension(pi: ExtensionAPI): void {
 
   // Commands (always registered — there's only one session now, no WF_ROLE split).
   pi.registerCommand("wf", {
-      description: "workflow 流水线:new / research / analyze / prd / oracle / prepare / build / split / next / review / status / close / verify / execute / resume / bug / task / done / abort",
+      description: "workflow 流水线:new / research / analyze / prd / oracle / prepare / build / split / go / pause / continue / stop / next / review / status / close / verify / execute / resume / bug / task / done / abort",
       getArgumentCompletions: (prefix: string) => {
-        const subs = ["new", "research", "analyze", "prd", "oracle", "prepare", "build", "split", "next", "review", "status", "close", "verify", "execute", "resume", "bug", "task", "done", "abort", "help"];
+        const subs = ["new", "research", "analyze", "prd", "oracle", "prepare", "build", "split", "go", "pause", "continue", "stop", "next", "review", "status", "close", "verify", "execute", "resume", "bug", "task", "done", "abort", "help"];
         const f = subs.filter((s) => s.startsWith(prefix));
         return f.length ? f.map((s) => ({ value: s, label: s })) : null;
       },
@@ -297,6 +298,22 @@ export default function workflowExtension(pi: ExtensionAPI): void {
             if (rest) { ctx.ui.notify("用法:/wf split（仅在 planning epic pane root）", "error"); break; }
             const result = await cmdPaneSplit(ctx, pi.events);
             ctx.ui.notify(result.summary, result.ok ? "info" : "warning");
+            break;
+          }
+          case "go": {
+            await cmdWfGo(ctx, pi.events as any);
+            break;
+          }
+          case "pause": {
+            await cmdWfPause(ctx, rest);
+            break;
+          }
+          case "stop": {
+            await cmdWfStop(ctx, rest);
+            break;
+          }
+          case "continue": {
+            await cmdWfContinue(ctx, rest, {}, pi.events as any);
             break;
           }
           case "next": await cmdPaneNext(ctx, rest, pi.events); break;
@@ -338,11 +355,15 @@ export default function workflowExtension(pi: ExtensionAPI): void {
               "/wf prepare <epicId>    从 canonical main root 绑定 PRD/split/task/baseline，生成 external delivery manifest 并分配全部 task",
               "/wf build <epicId>      task 尚不存在时创建/复用 exact-baseline planning worktree，打开 pane 并写 planning-awaiting-split；已有 delivery 保留 E40 recovery build",
               "/wf split               仅在 owned planning pane 启动 fresh read-only splitter，验证后 materialize/readback/prepare/promote 到 prepared-awaiting-go",
-              "/wf next <taskId>       仅在 owned epic pane root 显式选择一个 ready task，前台 V2 no-commit dev 后安全集成 commit",
-              "/wf review <taskId>     仅在 task integration 后前台启动一个 structured reviewer；pass 才 close task，绝不自动 next",
+              "/wf go                  严格串行运行 dev→integration→review，直到 typed attention 或 E41.5 final-stage seam",
+              "/wf pause [原因]         cooperative pause；最近安全 role boundary 生效，不声称 mid-tool kill",
+              "/wf continue <决策摘要>  失败/歧义时必填；写入并 readback Beads 后创建 fresh controller attempt",
+              "/wf stop [原因]          停止后续调度并保留现场证据",
+              "/wf next <taskId>       recovery/debug：显式选择一个 ready task，不是 autopilot 调度",
+              "/wf review <taskId>     recovery/debug：显式启动一个 reviewer，不是 autopilot 调度",
               "/wf status [epic...]   显示 delivery 进度、pane/worktree/branch/runtime/trust/ready；无参数兼容当前 workflow status",
               "/wf close <epic...>    requireIdle 安全关闭 pane；必须显式 epic，保留 reviewed worktree/branch，不 merge/push",
-              "E40 人工顺序: /execute --dry-run → /wf prepare → /wf build → Trust/verify → 逐 task next/review → status → idle close",
+              "E40 recovery/debug 手工顺序（仅用于故障恢复，不是正常 autopilot 流程）: /execute --dry-run → /wf prepare → /wf build → Trust/verify → 逐 task next/review → status → idle close",
               "/wf done                退出当前 V1 active epic,恢复普通 Pi;之后可 resume",
               "/wf abort               回滚到 execute baseline,task reopen,回到 plan",
               "/wf bug <描述>          在当前 epic 创建 bug",

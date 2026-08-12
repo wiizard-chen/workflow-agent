@@ -83,6 +83,8 @@ export interface PaneRunInspection {
   childRunId?: string;
   taskId?: string;
   kind?: "dev" | "review";
+  controllerAttemptId?: string;
+  commitSha?: string;
   artifactDir?: string;
   statePath: string;
   error?: string;
@@ -198,7 +200,7 @@ export function inspectPaneTaskRun(context: PaneExecutionContext): PaneRunInspec
     if (!state) return { paneStatus: "absent", statePath: context.statePath };
     return {
       paneStatus: state.status, runId: state.runId, childRunId: state.childRunId, taskId: state.taskId, kind: state.kind,
-      artifactDir: state.artifactDir, statePath: context.statePath,
+      controllerAttemptId: state.controllerAttemptId, commitSha: state.commitSha, artifactDir: state.artifactDir, statePath: context.statePath,
     };
   } catch (error) {
     return { paneStatus: "unknown", statePath: context.statePath, error: error instanceof Error ? error.message : String(error) };
