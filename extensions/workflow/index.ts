@@ -6,7 +6,7 @@ import { readRunSummary, formatUsageLine, readRepoBrief, reqPath, saveState } fr
 import * as bd from "../bd.ts";
 import { registerWorkflowProviders } from "../providers.ts";
 import { registerManagerTools } from "./manager-tools.ts";
-import { syncSubagentCapabilityCeiling, validateAdvisoryLaunchContract } from "./capabilities.ts";
+import { syncSubagentCapabilityCeiling, validateAdvisoryLaunchContract, clearOrphanedSplitterCapabilityCeilings } from "./capabilities.ts";
 import {
   cmdAbort, cmdAnalyze, cmdBug, cmdDone, cmdExecute, cmdNew, cmdPlan,
   cmdPrd, cmdResearch, cmdOracle, cmdResume, cmdStatus, cmdTask, cmdVerify,
@@ -48,6 +48,9 @@ export default function workflowExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("session_start", async (_e, ctx) => {
+    // A splitter ceiling is intentionally scoped to one future launch. Clear
+    // orphaned tokens on a fresh/resumed session before ordinary workflow use.
+    clearOrphanedSplitterCapabilityCeilings(ctx?.sessionManager?.getSessionId?.());
     // No epic is auto-restored. Normal Pi is the default; /wf resume presents
     // the Beads epic picker. Capture the pre-workflow active tool set so /wf
     // done can restore it exactly.

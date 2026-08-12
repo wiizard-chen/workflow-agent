@@ -19,9 +19,11 @@ export interface ModelProfileEntry { model: string; effort: ThinkingEffort; }
 export type ModelProfileValue = string | ModelProfileEntry;
 
 export interface ModelProfile {
-  /** Main PLAN discussion, issue analysis, splitting, and BUILD manager model. */
+  /** Main PLAN discussion and BUILD manager model. */
   main: ModelProfileValue;
   prd: ModelProfileValue;
+  /** E41 read-only PRD splitter. Legacy profiles deterministically fall back to main. */
+  splitter?: ModelProfileValue;
   dev: ModelProfileValue;
   reviewer: ModelProfileValue;
   finalReviewer: ModelProfileValue;
@@ -30,6 +32,7 @@ export interface ModelProfile {
 export interface ResolvedModelProfile {
   main: ModelProfileEntry;
   prd: ModelProfileEntry;
+  splitter: ModelProfileEntry;
   dev: ModelProfileEntry;
   reviewer: ModelProfileEntry;
   finalReviewer: ModelProfileEntry;
@@ -45,12 +48,16 @@ export interface WorkflowConfig {
   /** Execution layer config. All role models are resolved from the active model profile. */
   execute?: {
     driver?: "bd";          // only "bd" supported; default "bd"
-    maxParallel?: number;   // suggested parallel task(dev) calls for the manager prompt; default 1
+    maxParallel?: number;   // legacy manager hint; kept for compatibility
     pollIntervalMs?: number; // unused in omp-native path; kept for compat
     /** Automatic dev repairs after reviewer failures, before asking the user. */
     maxReviewerAutoFixes?: number;
     /** Stop if the exact same normalized issue set repeats this many consecutive reviews. */
     sameIssueStopAfter?: number;
+    /** E41 controller invariants. Parallel task execution is intentionally unavailable. */
+    maxParallelTasks?: number;
+    maxReviewRepairRounds?: number;
+    maxTransientProviderRetries?: number;
   };
 }
 

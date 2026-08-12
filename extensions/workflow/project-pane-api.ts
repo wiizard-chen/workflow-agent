@@ -90,6 +90,19 @@ export function pinnedPiSubagentsRoots(
   return [...new Set(roots.map((root) => path.resolve(root)))];
 }
 
+export function pinnedPiSubagentsRuntimeExtensionPaths(
+  sourceProjectRoot: string,
+  agentHome = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent"),
+  explicitRoot = process.env.WF_PI_SUBAGENTS_ROOT,
+): string[] {
+  const relative = path.join("src", "runs", "shared", "subagent-prompt-runtime.ts");
+  for (const root of pinnedPiSubagentsRoots(sourceProjectRoot, agentHome, explicitRoot)) {
+    const file = path.join(root, relative);
+    if (defaultPinnedHead(root) === PINNED_PI_SUBAGENTS_COMMIT && fs.existsSync(file)) return [fs.realpathSync(file)];
+  }
+  return [];
+}
+
 export function projectPaneApiCandidates(
   sourceProjectRoot: string,
   agentHome?: string,

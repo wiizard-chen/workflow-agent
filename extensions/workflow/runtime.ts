@@ -23,6 +23,7 @@ export const DEFAULT_MODEL_PROFILES: Record<string, ModelProfile> = {
   gpt56: {
     main: { model: "codex2api/gpt-5.6-sol", effort: "xhigh" },
     prd: { model: "codex2api/gpt-5.6-sol", effort: "high" },
+    splitter: { model: "codex2api/gpt-5.6-sol", effort: "xhigh" },
     dev: { model: "codex2api/gpt-5.6-terra", effort: "high" },
     reviewer: { model: "codex2api/gpt-5.6-luna", effort: "xhigh" },
     finalReviewer: { model: "codex2api/gpt-5.6-luna", effort: "xhigh" },
@@ -30,6 +31,7 @@ export const DEFAULT_MODEL_PROFILES: Record<string, ModelProfile> = {
   "deepseek-glm": {
     main: { model: "deepseek/deepseek-v4-pro", effort: "high" },
     prd: { model: "zai/glm-5.2", effort: "high" },
+    splitter: { model: "deepseek/deepseek-v4-pro", effort: "high" },
     dev: { model: "deepseek/deepseek-v4-flash", effort: "high" },
     reviewer: { model: "zai/glm-5.2", effort: "high" },
     finalReviewer: { model: "zai/glm-5.2", effort: "high" },
@@ -38,7 +40,7 @@ export const DEFAULT_MODEL_PROFILES: Record<string, ModelProfile> = {
 
 const THINKING_EFFORTS = new Set<ThinkingEffort>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const DEFAULT_ROLE_EFFORT: Record<keyof ResolvedModelProfile, ThinkingEffort> = {
-  main: "xhigh", prd: "high", dev: "high", reviewer: "xhigh", finalReviewer: "xhigh",
+  main: "xhigh", prd: "high", splitter: "xhigh", dev: "high", reviewer: "xhigh", finalReviewer: "xhigh",
 };
 
 function defaultEffortForProfile(profileName: string | undefined, key: keyof ResolvedModelProfile): ThinkingEffort {
@@ -70,6 +72,7 @@ export function activeModelProfile(config: WorkflowConfig = CONFIG): ResolvedMod
   return {
     main: parseProfileEntry(profile.main, "main", config.activeModelProfile),
     prd: parseProfileEntry(profile.prd, "prd", config.activeModelProfile),
+    splitter: parseProfileEntry(profile.splitter ?? profile.main, "splitter", config.activeModelProfile),
     dev: parseProfileEntry(profile.dev, "dev", config.activeModelProfile),
     reviewer: parseProfileEntry(profile.reviewer, "reviewer", config.activeModelProfile),
     finalReviewer: parseProfileEntry(profile.finalReviewer, "finalReviewer", config.activeModelProfile),
@@ -90,6 +93,7 @@ export async function assertActiveProfileModelsAvailable(ctx: ExtensionCommandCo
 export function workflowAgentConfig(agent: string, config: WorkflowConfig = CONFIG): ModelProfileEntry {
   const profile = activeModelProfile(config);
   if (agent === "pi-workflow.prd-writer") return profile.prd;
+  if (agent === "pi-workflow.splitter") return profile.splitter;
   if (agent === "pi-workflow.dev") return profile.dev;
   if (agent === "pi-workflow.reviewer") return profile.reviewer;
   if (agent === "pi-workflow.final-reviewer") return profile.finalReviewer;
@@ -111,6 +115,7 @@ function roleFromEntry(entry: ModelProfileEntry): RoleRef {
 function derivedRoles(profile: ModelProfile, profileName: string): WorkflowConfig["roles"] {
   const resolved: ResolvedModelProfile = {
     main: parseProfileEntry(profile.main, "main", profileName), prd: parseProfileEntry(profile.prd, "prd", profileName),
+    splitter: parseProfileEntry(profile.splitter ?? profile.main, "splitter", profileName),
     dev: parseProfileEntry(profile.dev, "dev", profileName), reviewer: parseProfileEntry(profile.reviewer, "reviewer", profileName),
     finalReviewer: parseProfileEntry(profile.finalReviewer, "finalReviewer", profileName),
   };
@@ -140,6 +145,9 @@ export const DEFAULT_CONFIG: WorkflowConfig = {
     pollIntervalMs: 2000,
     maxReviewerAutoFixes: 3,
     sameIssueStopAfter: 2,
+    maxParallelTasks: 1,
+    maxReviewRepairRounds: 3,
+    maxTransientProviderRetries: 2,
   },
 };
 
@@ -149,6 +157,52 @@ export function configuredActiveProfileName(raw: any, fallback: string): string 
     throw new Error("workflow 配置 activeModelProfile 必须是非空字符串");
   }
   return raw.activeModelProfile.trim();
+}
+
+export function parseWorkflowConfig(raw: any, source = "<memory>"): WorkflowConfig {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error(`workflow 配置根必须是对象 (${source})`);
+  if (raw.execute !== undefined && (!raw.execute || typeof raw.execute !== "object" || Array.isArray(raw.execute))) {
+    throw new Error(`workflow 配置 execute 必须是对象 (${source})`);
+  }
+  if (raw.modelProfiles !== undefined && (!raw.modelProfiles || typeof raw.modelProfiles !== "object" || Array.isArray(raw.modelProfiles))) {
+    throw new Error(`workflow 配置 modelProfiles 必须是对象 (${source})`);
+  }
+  const modelProfiles = { ...DEFAULT_MODEL_PROFILES, ...(raw.modelProfiles || {}) } as Record<string, ModelProfile>;
+  let activeName: string;
+  try { activeName = configuredActiveProfileName(raw, DEFAULT_CONFIG.activeModelProfile); }
+  catch (e) { throw new Error(`${(e as Error).message} (${source})`); }
+  const profile = modelProfiles[activeName];
+  if (!profile) throw new Error(`workflow 配置引用未知 profile:${activeName} (${source})`);
+  const execute = { ...DEFAULT_CONFIG.execute, ...(raw.execute || {}) };
+  for (const [field, value] of [
+    ["maxReviewerAutoFixes", execute.maxReviewerAutoFixes],
+    ["sameIssueStopAfter", execute.sameIssueStopAfter],
+  ] as const) {
+    if (!Number.isInteger(value) || Number(value) < 1) {
+      throw new Error(`workflow 配置 execute.${field} 必须是 >=1 的整数 (${source})`);
+    }
+  }
+  if (execute.maxParallelTasks !== 1) {
+    throw new Error(`workflow 配置 execute.maxParallelTasks 必须精确为 1 (${source})`);
+  }
+  for (const [field, value, maximum] of [
+    ["maxReviewRepairRounds", execute.maxReviewRepairRounds, 3],
+    ["maxTransientProviderRetries", execute.maxTransientProviderRetries, 2],
+  ] as const) {
+    if (!Number.isInteger(value) || Number(value) < 0 || Number(value) > maximum) {
+      throw new Error(`workflow 配置 execute.${field} 必须是 0..${maximum} 的整数 (${source})`);
+    }
+  }
+  const config: WorkflowConfig = {
+    providers: { ...DEFAULT_CONFIG.providers, ...(raw.providers || {}) },
+    activeModelProfile: activeName,
+    modelProfiles,
+    roles: derivedRoles(profile, activeName),
+    build: { ...DEFAULT_CONFIG.build, ...(raw.build || {}) },
+    execute,
+  };
+  activeModelProfile(config);
+  return config;
 }
 
 export function loadConfig(): WorkflowConfig {
@@ -163,34 +217,7 @@ export function loadConfig(): WorkflowConfig {
   let raw: any;
   try { raw = JSON.parse(fs.readFileSync(configPath, "utf8")); }
   catch (e) { throw new Error(`workflow 配置解析失败:${configPath}:${(e as Error).message}`); }
-  if (raw.modelProfiles !== undefined && (!raw.modelProfiles || typeof raw.modelProfiles !== "object" || Array.isArray(raw.modelProfiles))) {
-    throw new Error(`workflow 配置 modelProfiles 必须是对象 (${configPath})`);
-  }
-  const modelProfiles = { ...DEFAULT_MODEL_PROFILES, ...(raw.modelProfiles || {}) } as Record<string, ModelProfile>;
-  let activeName: string;
-  try { activeName = configuredActiveProfileName(raw, DEFAULT_CONFIG.activeModelProfile); }
-  catch (e) { throw new Error(`${(e as Error).message} (${configPath})`); }
-  const profile = modelProfiles[activeName];
-  if (!profile) throw new Error(`workflow 配置引用未知 profile:${activeName} (${configPath})`);
-  const execute = { ...DEFAULT_CONFIG.execute, ...(raw.execute || {}) };
-  for (const [field, value] of [
-    ["maxReviewerAutoFixes", execute.maxReviewerAutoFixes],
-    ["sameIssueStopAfter", execute.sameIssueStopAfter],
-  ] as const) {
-    if (!Number.isInteger(value) || Number(value) < 1) {
-      throw new Error(`workflow 配置 execute.${field} 必须是 >=1 的整数 (${configPath})`);
-    }
-  }
-  const config: WorkflowConfig = {
-    providers: { ...DEFAULT_CONFIG.providers, ...(raw.providers || {}) },
-    activeModelProfile: activeName,
-    modelProfiles,
-    roles: derivedRoles(profile, activeName),
-    build: { ...DEFAULT_CONFIG.build, ...(raw.build || {}) },
-    execute,
-  };
-  activeModelProfile(config);
-  return config;
+  return parseWorkflowConfig(raw, configPath);
 }
 
 export const PLAN_INTERROGATION_MARKER = "<pi-workflow-plan-interrogation>";
@@ -371,6 +398,65 @@ export function bundledAgentsDir(): string {
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", ".pi", "agents");
 }
 
+export const SPLITTER_EFFECTIVE_TOOLS = ["read", "grep", "find", "ls"] as const;
+
+function splitterFrontmatter(file: string): Record<string, string> {
+  const text = fs.readFileSync(file, "utf8");
+  const block = text.match(/^---\s*\n([\s\S]*?)\n---/)?.[1];
+  if (!block) throw new Error(`splitter agent 缺少 frontmatter:${file}`);
+  const out: Record<string, string> = {};
+  for (const line of block.split("\n")) {
+    const match = line.match(/^([A-Za-z][A-Za-z0-9]*):\s*(.*)$/);
+    if (match) out[match[1]] = match[2].trim();
+  }
+  return out;
+}
+
+/** Task-01 pure preflight seam for the later /wf split launcher. */
+export function validateSplitterLaunchEnvelope(input: Record<string, unknown>, expected: { repo: string; output: string }, config: WorkflowConfig = CONFIG): string | undefined {
+  const allowed = new Set(["agent", "task", "context", "cwd", "output", "model", "thinking"]);
+  const unsupported = Object.keys(input).filter((key) => !allowed.has(key));
+  if (unsupported.length > 0) return `splitter 参数不允许:${unsupported.join(",")}`;
+  const role = workflowAgentConfig("pi-workflow.splitter", config);
+  if (input.agent !== "pi-workflow.splitter") return "splitter agent identity 必须是 pi-workflow.splitter";
+  if (input.context !== "fresh") return "splitter 必须 context=fresh";
+  if (resolvedPath(input.cwd) !== path.resolve(expected.repo)) return `splitter cwd 必须精确为 ${path.resolve(expected.repo)}`;
+  if (resolvedPath(input.output) !== path.resolve(expected.output)) return `splitter output 必须精确为 ${path.resolve(expected.output)}`;
+  if (input.model !== role.model) return `splitter model 必须是 active profile 配置:${role.model}`;
+  if (input.thinking !== role.effort) return `splitter effort 必须是 active profile 配置:${role.effort}`;
+  return undefined;
+}
+
+/** Validate the bundled splitter source and all ambient settings that could change its capabilities. */
+export function assertSplitterRuntimeBoundary(repo: string): void {
+  const source = path.join(bundledAgentsDir(), "splitter.md");
+  const canonicalSource = fs.realpathSync(source);
+  if (canonicalSource !== path.resolve(source)) throw new Error(`splitter agent source 不是 canonical bundled path:${source}`);
+  const fm = splitterFrontmatter(source);
+  if (fm.name !== "splitter" || fm.package !== "pi-workflow" || fm.systemPromptMode !== "replace" || fm.inheritSkills !== "false") {
+    throw new Error(`splitter agent provenance/frontmatter 无效:${source}`);
+  }
+  const tools = (fm.tools ?? "").split(",").map((item) => item.trim()).filter(Boolean);
+  if (JSON.stringify(tools) !== JSON.stringify(SPLITTER_EFFECTIVE_TOOLS)) throw new Error(`splitter effective tools 无效:${tools.join(",")}`);
+  if (fm.extensions !== "[]") throw new Error("splitter 必须显式 extensions: [] 禁止继承 ambient extensions");
+  assertWorkflowAgentsUnshadowed(repo);
+  const projectSettings = nearestProjectSettings(repo);
+  for (const settingsPath of [
+    path.join(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent"), "settings.json"),
+    ...(projectSettings ? [projectSettings] : []),
+  ]) {
+    const settings = readJson(settingsPath);
+    const subagents = settings?.subagents;
+    if (Array.isArray(subagents?.defaultExtensions) && subagents.defaultExtensions.length > 0) {
+      throw new Error(`splitter 禁止 subagents.defaultExtensions (${settingsPath})`);
+    }
+    if (subagents?.disableBuiltins === true) throw new Error(`splitter runtime 被禁用 (${settingsPath})`);
+    if (subagents?.agentOverrides && Object.prototype.hasOwnProperty.call(subagents.agentOverrides, "pi-workflow.splitter")) {
+      throw new Error(`splitter 禁止任何 settings override (${settingsPath})`);
+    }
+  }
+}
+
 export function agentRuntimeName(file: string): string | undefined {
   try {
     const text = fs.readFileSync(file, "utf8");
@@ -396,7 +482,7 @@ export function markdownFiles(dir: string): string[] {
 /** Fail closed if higher-precedence user/target definitions can shadow roles. */
 export function assertWorkflowAgentsUnshadowed(repo: string): void {
   const required = new Set([
-    "pi-workflow.dev", "pi-workflow.reviewer",
+    "pi-workflow.dev", "pi-workflow.reviewer", "pi-workflow.splitter",
     "pi-workflow.prd-writer", "pi-workflow.final-reviewer",
   ]);
   const bundled = bundledAgentsDir();
@@ -418,7 +504,11 @@ export function assertWorkflowAgentsUnshadowed(repo: string): void {
     path.join(repo, ".pi", "settings.json"),
   ]) {
     const settings = readJson(settingsPath);
-    const overrides = settings?.subagents?.agentOverrides;
+    const subagents = settings?.subagents;
+    if (Array.isArray(subagents?.defaultExtensions) && subagents.defaultExtensions.length > 0) {
+      throw new Error(`workflow agent 禁止 subagents.defaultExtensions (${settingsPath})`);
+    }
+    const overrides = subagents?.agentOverrides;
     if (!overrides || typeof overrides !== "object") continue;
     for (const runtime of required) if (Object.prototype.hasOwnProperty.call(overrides, runtime)) {
       throw new Error(`workflow agent 存在 settings override:${runtime} (${settingsPath})`);
