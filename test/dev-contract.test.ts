@@ -46,6 +46,7 @@ test("V2 launcher prompt binds task, cwd, baseline, spec, artifact boundary and 
     specPath: "/tmp/repo/spec.md",
     artifactBoundary: "/tmp/repo/.pi-workflow-runtime/repo/epic-1",
     verifyCommand: "npm test",
+    controllerAttemptId: "run-to-attention-1",
     retryFeedback: ["fix the parser"],
   });
   assert.ok(prompt.startsWith(`[${V2_DEV_CONTRACT_MARKER}]`));
@@ -56,6 +57,7 @@ test("V2 launcher prompt binds task, cwd, baseline, spec, artifact boundary and 
   assert.ok(prompt.includes("specPath: /tmp/repo/spec.md"));
   assert.ok(prompt.includes("artifactBoundary: /tmp/repo/.pi-workflow-runtime/repo/epic-1"));
   assert.ok(prompt.includes("verifyCommand: npm test"));
+  assert.ok(prompt.includes("controllerAttemptId: run-to-attention-1"));
   assert.ok(prompt.includes("Mandatory retry feedback:\n- fix the parser"));
   assert.match(prompt, /commitSha must be null/);
 });

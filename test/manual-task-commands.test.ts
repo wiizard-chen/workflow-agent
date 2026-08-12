@@ -123,6 +123,72 @@ function baseOverrides(input: {
   };
 }
 
+test("manual commands generate fresh controller attempt identities per invocation", async () => {
+  const f = fixture("epic-fresh-manual-attempt");
+  try {
+    const taskId = `${f.epicId}.1`; const task = issue({ id: taskId, status: "open", assignee: "pi-workflow.dev", notes: `规格文件:${f.spec}` });
+    const owners: string[] = [];
+    for (let round = 0; round < 2; round += 1) {
+      const context = resolveCurrentEpicPane(f.worktree.worktreePath); fs.rmSync(context.statePath, { force: true });
+      const overrides = baseOverrides({ task, cwd: f.worktree.worktreePath, delegate: async (_events, _api, request) => {
+        owners.push(request.ownerRunId);
+        const head = git(f.worktree.worktreePath, "rev-parse", "HEAD");
+        return completedReceipt(request, { mode: "v2-pane-no-commit", taskId, baselineSha: head, workingTreeHead: head, filesChanged: ["file.txt"], verifyPassed: true, verifyCommand: "npm test", verifyOutput: "pass", commitSha: null, residualRisks: [] });
+      } });
+      overrides.integrate = (context, state) => {
+        const patchPath = path.join(state.artifactDir, "task.patch"); fs.writeFileSync(patchPath, "fixture patch\n");
+        const manifest = { schemaVersion: 1 as const, epicId: context.epicId, taskId: state.taskId, devRunId: state.runId, baseCommit: state.baseCommit, commitSha: state.baseCommit, patchPath, patchSha256: createHash("sha256").update(fs.readFileSync(patchPath)).digest("hex"), files: ["file.txt"], integratedAt: "now", commitMessage: `wf task ${state.taskId} (run=${state.runId})`, devResultPath: path.join(state.artifactDir, "result.json"), devResultSha256: createHash("sha256").update(fs.readFileSync(path.join(state.artifactDir, "result.json"))).digest("hex") };
+        fs.writeFileSync(path.join(state.artifactDir, "integration.json"), JSON.stringify(manifest));
+        return { state: updatePaneRunState(context, state, { status: "completed", commitSha: manifest.commitSha, patchPath, integrationManifestSha256: createHash("sha256").update(fs.readFileSync(path.join(state.artifactDir, "integration.json"))).digest("hex") }), manifest };
+      };
+      overrides.id = () => `manual-${round + 1}`;
+      const uiResult = await cmdPaneNext(ctx(f.worktree.worktreePath).value, taskId, overrides.events!, overrides);
+      assert.equal(uiResult.ok, true, uiResult.error);
+    }
+    assert.equal(owners.length, 2); assert.notEqual(owners[0], owners[1]); assert.match(owners[0], /^wf-e31:manual:/);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("manual review-fail evidence is automatically supplied to one fresh repair dev", async () => {
+  const f = fixture("epic-manual-repair-chain");
+  try {
+    const taskId = `${f.epicId}.1`; const context = resolveCurrentEpicPane(f.worktree.worktreePath);
+    const baseline = git(f.worktree.worktreePath, "rev-parse", "HEAD");
+    fs.writeFileSync(path.join(f.worktree.worktreePath, "file.txt"), "reviewed\n");
+    git(f.worktree.worktreePath, "add", "file.txt");
+    git(f.worktree.worktreePath, "commit", "-m", "reviewed integration");
+    const reviewedCommit = git(f.worktree.worktreePath, "rev-parse", "HEAD");
+    const prior = { taskId, baseline, commitSha: reviewedCommit, verdict: "fail" as const, issues: [{ severity: "major" as const, file: "file.txt", line: 1, desc: "repair this" }], summary: "fail" };
+    const priorDir = path.join(context.runsRoot, "manual-prior-review"); fs.mkdirSync(priorDir, { recursive: true }); fs.writeFileSync(path.join(priorDir, "result.json"), JSON.stringify(prior));
+    let priorState = createPaneRunState(context, { runId: "manual-prior-review", taskId, kind: "review", agent: "pi-workflow.reviewer", baseCommit: baseline, artifactDir: priorDir, taskReviewBaseline: baseline });
+    writePaneRunState(context, priorState); priorState = updatePaneRunState(context, priorState, { status: "review-failed", commitSha: reviewedCommit, reviewResultSha256: createHash("sha256").update(fs.readFileSync(path.join(priorDir, "result.json"))).digest("hex") });
+    const task = issue({ id: taskId, status: "open", assignee: "pi-workflow.dev", notes: `规格文件:${f.spec}` }); const seen: DelegationRequest[] = [];
+    const overrides = baseOverrides({ task, cwd: f.worktree.worktreePath, delegate: async (_events, _api, request) => {
+      seen.push(request); return completedReceipt(request, { mode: "v2-pane-no-commit", taskId, baselineSha: reviewedCommit, workingTreeHead: reviewedCommit, filesChanged: ["file.txt"], verifyPassed: true, verifyCommand: "npm test", verifyOutput: "pass", commitSha: null, residualRisks: [] });
+    } });
+    overrides.integrate = (ctx2, state) => {
+      const patchPath = path.join(state.artifactDir, "task.patch"); fs.writeFileSync(patchPath, "fixture patch\n"); const resultPath = path.join(state.artifactDir, "result.json");
+      const manifest = { schemaVersion: 1 as const, epicId: ctx2.epicId, taskId, devRunId: state.runId, baseCommit: state.baseCommit, commitSha: reviewedCommit, patchPath, patchSha256: createHash("sha256").update(fs.readFileSync(patchPath)).digest("hex"), files: ["file.txt"], integratedAt: "now", commitMessage: `wf task ${taskId} (run=${state.runId})`, devResultPath: resultPath, devResultSha256: createHash("sha256").update(fs.readFileSync(resultPath)).digest("hex") };
+      fs.writeFileSync(path.join(state.artifactDir, "integration.json"), JSON.stringify(manifest)); return { state: updatePaneRunState(ctx2, state, { status: "completed", commitSha: reviewedCommit, patchPath, integrationManifestSha256: createHash("sha256").update(fs.readFileSync(path.join(state.artifactDir, "integration.json"))).digest("hex") }), manifest };
+    };
+    const result = await cmdPaneNext(ctx(f.worktree.worktreePath).value, taskId, overrides.events!, overrides);
+    assert.equal(result.ok, true, result.error); assert.match(seen[0].task, /previousReviewCommit:/); assert.match(seen[0].task, /repair this/);
+    assert.equal(readPaneRunState(context)?.previousReviewSha256, priorState.reviewResultSha256);
+
+    const reviewerTask = issue({ id: taskId, status: "open", assignee: "pi-workflow.reviewer", notes: `规格文件:${f.spec}` });
+    const reviewSeen: DelegationRequest[] = [];
+    const reviewOverrides = baseOverrides({ task: reviewerTask, cwd: f.worktree.worktreePath, delegate: async (_events, _api, request) => {
+      reviewSeen.push(request);
+      return completedReceipt(request, { taskId, baseline, commitSha: reviewedCommit, verdict: "fail", issues: [{ severity: "major", file: "file.txt", line: 1, desc: "still broken" }], summary: "fail again" });
+    } });
+    reviewOverrides.id = () => "manual-repair-review";
+    const reviewResult = await cmdPaneReview(ctx(f.worktree.worktreePath).value, taskId, reviewOverrides.events!, reviewOverrides);
+    assert.equal(reviewResult.status, "review-failed", reviewResult.error); assert.equal(reviewSeen.length, 1);
+    assert.match(reviewSeen[0].task, /previousReviewAuditCommit:/); assert.match(reviewSeen[0].task, new RegExp(prior.commitSha));
+    assert.match(reviewSeen[0].task, new RegExp(`baseline: ${baseline}`));
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
 test("/wf next validates, claims once, sends one structured foreground dev request and integrates before reviewer-ready", async () => {
   const f = fixture();
   try {
@@ -293,14 +359,18 @@ function prepareIntegrated(f: ReturnType<typeof fixture>, taskId: string) {
   const devResultPath = path.join(artifactDir, "result.json");
   fs.writeFileSync(devResultPath, JSON.stringify({ taskId }));
   const devResultSha256 = createHash("sha256").update(fs.readFileSync(devResultPath)).digest("hex");
-  let state = createPaneRunState(context, { runId: "dev-run", taskId, kind: "dev", agent: "pi-workflow.dev", baseCommit, artifactDir });
-  writePaneRunState(context, state);
-  state = updatePaneRunState(context, state, { status: "completed", commitSha, patchPath });
-  fs.writeFileSync(path.join(artifactDir, "integration.json"), JSON.stringify({
-    schemaVersion: 1, epicId: f.epicId, taskId, devRunId: state.runId, baseCommit, commitSha, patchPath,
+  const manifest = {
+    schemaVersion: 1, epicId: f.epicId, taskId, devRunId: "dev-run", baseCommit, commitSha, patchPath,
     patchSha256, files: ["file.txt"], integratedAt: "2026-01-01T00:00:00Z",
-    commitMessage: `wf task ${taskId} (run=${state.runId})`, devResultPath, devResultSha256,
-  }, null, 2));
+    commitMessage: `wf task ${taskId} (run=dev-run)`, devResultPath, devResultSha256,
+  };
+  fs.writeFileSync(path.join(artifactDir, "integration.json"), JSON.stringify(manifest, null, 2));
+  let state = createPaneRunState(context, { runId: "dev-run", taskId, kind: "dev", agent: "pi-workflow.dev", baseCommit, artifactDir, taskReviewBaseline: baseCommit });
+  writePaneRunState(context, state);
+  state = updatePaneRunState(context, state, {
+    status: "completed", commitSha, patchPath,
+    integrationManifestSha256: createHash("sha256").update(fs.readFileSync(path.join(artifactDir, "integration.json"))).digest("hex"),
+  });
   return { context, baseCommit, commitSha, patchPath };
 }
 

@@ -1,9 +1,9 @@
-import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { PaneExecutionContext, PaneRunState } from "./pane-execution.ts";
 import { updatePaneRunState } from "./pane-execution.ts";
+import { readJsonStableNoFollow, readStableNoFollow, sha256Bytes, writeExclusiveJsonNoFollow, writeExclusiveNoFollow } from "./safe-artifacts.ts";
 
 export interface IntegrationManifest {
   schemaVersion: 1;
@@ -40,8 +40,17 @@ export interface IntegrationGitResult {
   stderr: Buffer;
 }
 
+export type TaskIntegrationPhase = "preflight" | "capture" | "apply-check" | "apply-index" | "commit" | "artifact" | "beads-comment" | "beads-assignment" | "state-finalization";
+export class TaskIntegrationError extends Error {
+  readonly phase: TaskIntegrationPhase;
+  readonly rootClass: "integration" | "beads-finalization" | "state-finalization";
+  constructor(phase: TaskIntegrationPhase, rootClass: TaskIntegrationError["rootClass"], message: string, options?: { cause?: unknown }) {
+    super(message, options); this.name = "TaskIntegrationError"; this.phase = phase; this.rootClass = rootClass;
+  }
+}
+
 export interface TaskIntegrationDeps {
-  git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): IntegrationGitResult;
+  git(cwd: string, args: string[], env?: NodeJS.ProcessEnv, input?: Buffer): IntegrationGitResult;
   comment(repo: string, taskId: string, text: string): void;
   assignReviewer(repo: string, taskId: string): void;
   now(): string;
@@ -67,10 +76,10 @@ function sanitizedGitEnv(overrides?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 }
 
 const defaultDeps: TaskIntegrationDeps = {
-  git: (cwd, args, env) => {
+  git: (cwd, args, env, input) => {
     const result = spawnSync("git", ["-C", cwd, ...args], {
-      env: sanitizedGitEnv(env),
-      encoding: "buffer", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 128 * 1024 * 1024,
+      env: sanitizedGitEnv(env), input,
+      encoding: "buffer", stdio: [input ? "pipe" : "ignore", "pipe", "pipe"], maxBuffer: 128 * 1024 * 1024,
     });
     return {
       status: result.status ?? 1,
@@ -90,22 +99,25 @@ function depsWith(overrides: Partial<TaskIntegrationDeps>): TaskIntegrationDeps 
 function text(result: IntegrationGitResult): string { return result.stdout.toString("utf8").trim(); }
 function errorText(result: IntegrationGitResult): string { return result.stderr.toString("utf8").trim() || `exit ${result.status}`; }
 
-function git(deps: TaskIntegrationDeps, cwd: string, args: string[], env?: NodeJS.ProcessEnv): IntegrationGitResult {
+function git(deps: TaskIntegrationDeps, cwd: string, args: string[], env?: NodeJS.ProcessEnv, input?: Buffer): IntegrationGitResult {
   deps.beforeStep?.(`git ${args.join(" ")}`);
-  return deps.git(cwd, args, env);
+  return deps.git(cwd, args, env, input);
 }
 
-function gitOk(deps: TaskIntegrationDeps, cwd: string, args: string[], env?: NodeJS.ProcessEnv): IntegrationGitResult {
-  const result = git(deps, cwd, args, env);
+function gitOk(deps: TaskIntegrationDeps, cwd: string, args: string[], env?: NodeJS.ProcessEnv, input?: Buffer): IntegrationGitResult {
+  const result = git(deps, cwd, args, env, input);
   if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed:${errorText(result)}`);
   return result;
 }
 
-function sha256(data: Buffer | string): string {
-  return createHash("sha256").update(data).digest("hex");
-}
+function sha256(data: Buffer | string): string { return sha256Bytes(data); }
 
-function sha256File(file: string): string { return sha256(fs.readFileSync(file)); }
+function writeExclusive(file: string, data: Buffer | string): void { writeExclusiveNoFollow(file, data); }
+function writeExclusiveJson(file: string, value: unknown): Buffer {
+  const bytes = Buffer.from(`${JSON.stringify(value, null, 2)}\n`);
+  writeExclusiveJsonNoFollow(file, value);
+  return bytes;
+}
 
 function safeRelative(value: string): boolean {
   if (!value || path.isAbsolute(value) || value.includes("\0")) return false;
@@ -153,27 +165,18 @@ function removeCapturedUntracked(worktree: string, paths: string[]): void {
   }
 }
 
-function writeExclusive(file: string, data: Buffer | string): void {
-  const handle = fs.openSync(file, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
-  try { fs.writeFileSync(handle, data); fs.fsyncSync(handle); }
-  finally { fs.closeSync(handle); }
-}
-
-function writeExclusiveJson(file: string, value: unknown): void {
-  writeExclusive(file, `${JSON.stringify(value, null, 2)}\n`);
-}
 
 function readDevResult(state: PaneRunState): { value: V2DevResult; path: string; sha256: string } {
   const resultPath = path.join(state.artifactDir, "result.json");
-  const raw = fs.readFileSync(resultPath);
-  const value = JSON.parse(raw.toString("utf8")) as V2DevResult;
+  const raw = readJsonStableNoFollow(resultPath, "dev result", state.artifactDir);
+  const value = raw.value as V2DevResult;
   if (value.mode !== "v2-pane-no-commit" || value.taskId !== state.taskId || value.baselineSha !== state.baseCommit
     || value.workingTreeHead !== state.baseCommit || value.verifyPassed !== true || value.commitSha !== null
     || !Array.isArray(value.filesChanged) || value.filesChanged.length === 0 || value.filesChanged.some((file) => typeof file !== "string" || !safeRelative(file))
     || new Set(value.filesChanged).size !== value.filesChanged.length || !Array.isArray(value.residualRisks)) {
     throw new Error(`invalid dev result provenance:${resultPath}`);
   }
-  return { value, path: resultPath, sha256: sha256(raw) };
+  return { value, path: resultPath, sha256: raw.sha256 };
 }
 
 function assertRealIndexAtBase(deps: TaskIntegrationDeps, context: PaneExecutionContext, state: PaneRunState): void {
@@ -223,9 +226,11 @@ export function integrateCompletedDevRun(
   let changedPaths: string[] = [];
   let patchSha256: string | undefined;
   let commitSha: string | undefined;
+  let phase: TaskIntegrationPhase = "preflight";
   let currentState = state;
 
   try {
+    phase = "capture";
     const devResult = readDevResult(state);
     assertRealIndexAtBase(deps, context, state);
     untracked = untrackedPaths(deps, context.worktreePath);
@@ -262,14 +267,19 @@ export function integrateCompletedDevRun(
 
     deps.beforeStep?.("restore captured baseline");
     restoreCapturedBaseline(deps, context, state, untracked);
-    gitOk(deps, context.worktreePath, ["apply", "--check", patchPath]);
-    gitOk(deps, context.worktreePath, ["apply", "--index", patchPath]);
+    const persistedPatch = readStableNoFollow(patchPath, "captured patch", state.artifactDir);
+    if (persistedPatch.sha256 !== patchSha256 || !persistedPatch.bytes.equals(patch)) throw new TaskIntegrationError("artifact", "integration", "captured patch changed after publication");
+    phase = "apply-check";
+    gitOk(deps, context.worktreePath, ["apply", "--check", "-"], undefined, patch);
+    phase = "apply-index";
+    gitOk(deps, context.worktreePath, ["apply", "--index", "-"], undefined, patch);
     gitOk(deps, context.worktreePath, ["diff", "--cached", "--check"]);
     const unstaged = git(deps, context.worktreePath, ["diff", "--quiet", "--"]);
     if (unstaged.status !== 0) throw new Error(`unstaged changes remain after indexed apply:${errorText(unstaged)}`);
     const appliedNames = nulPaths(gitOk(deps, context.worktreePath, ["diff", "--cached", "--name-only", "-z", state.baseCommit, "--"]).stdout).sort();
     if (appliedNames.join("\0") !== [...changedPaths].sort().join("\0")) throw new Error("real-index applied paths differ from captured patch");
     const message = `wf task ${state.taskId} (run=${state.runId})`;
+    phase = "commit";
     gitOk(deps, context.worktreePath, ["commit", "-m", message]);
     commitSha = text(gitOk(deps, context.worktreePath, ["rev-parse", "HEAD"]));
     if (!/^[0-9a-f]{40}$/.test(commitSha) || commitSha === state.baseCommit) throw new Error(`integration commit invalid:${commitSha}`);
@@ -284,23 +294,34 @@ export function integrateCompletedDevRun(
       baseCommit: state.baseCommit, commitSha, patchPath, patchSha256, files: changedPaths,
       integratedAt: deps.now(), commitMessage: message, devResultPath: devResult.path, devResultSha256: devResult.sha256,
     };
-    writeExclusiveJson(manifestPath, manifest);
-    deps.comment(context.repositoryRoot, state.taskId,
-      `wf integration commit=${commitSha} run=${state.runId} base=${state.baseCommit} patchSha256=${patchSha256} artifact=${state.artifactDir}`);
-    deps.assignReviewer(context.repositoryRoot, state.taskId);
-    currentState = updatePaneRunState(context, currentState, { status: "completed", commitSha, patchPath });
+    phase = "artifact";
+    const manifestBytes = writeExclusiveJson(manifestPath, manifest);
+    const integrationManifestSha256 = sha256(manifestBytes);
+    const anchored = readStableNoFollow(manifestPath, "integration manifest", state.artifactDir);
+    if (anchored.sha256 !== integrationManifestSha256 || !anchored.bytes.equals(manifestBytes)) throw new TaskIntegrationError("artifact", "integration", "integration manifest changed while anchoring");
+    phase = "beads-comment";
+    try { deps.comment(context.repositoryRoot, state.taskId,
+      `wf integration commit=${commitSha} run=${state.runId} base=${state.baseCommit} patchSha256=${patchSha256} artifact=${state.artifactDir}`); }
+    catch (error) { throw new TaskIntegrationError("beads-comment", "beads-finalization", `integration Beads comment failed:${(error as Error).message}`, { cause: error }); }
+    phase = "beads-assignment";
+    try { deps.assignReviewer(context.repositoryRoot, state.taskId); }
+    catch (error) { throw new TaskIntegrationError("beads-assignment", "beads-finalization", `integration reviewer assignment failed:${(error as Error).message}`, { cause: error }); }
+    phase = "state-finalization";
+    try { currentState = updatePaneRunState(context, currentState, { status: "completed", commitSha, patchPath, integrationManifestSha256 }); }
+    catch (error) { throw new TaskIntegrationError("state-finalization", "state-finalization", `integration state finalization failed:${(error as Error).message}`, { cause: error }); }
     return { state: currentState, manifest };
   } catch (error) {
     fs.rmSync(tempIndex, { force: true });
     const message = error instanceof Error ? error.message : String(error);
+    const root = error instanceof TaskIntegrationError ? error : new TaskIntegrationError(phase, "integration", message, { cause: error });
     if (captured) {
-      currentState = updatePaneRunState(context, currentState, {
-        status: "integration-failed", patchPath, ...(commitSha ? { commitSha } : {}), error: message,
-      });
+      try { currentState = updatePaneRunState(context, currentState, {
+        status: "integration-failed", patchPath, ...(commitSha ? { commitSha } : {}), error: root.message,
+      }); } catch { /* exact Git/artifact scene is stronger than fabricated state */ }
     } else {
-      currentState = updatePaneRunState(context, currentState, { status: "partial-cleanup", error: message });
+      try { currentState = updatePaneRunState(context, currentState, { status: "partial-cleanup", error: root.message }); } catch { /* preserve source scene */ }
     }
-    throw error;
+    throw root;
   }
 }
 

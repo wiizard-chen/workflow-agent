@@ -119,6 +119,48 @@ test("rejects invalid_request responses that omit ownerRunId/nodeId", async () =
   );
 });
 
+test("already-aborted signal rejects without emitting request", async () => {
+  const bus = new Bus();
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    delegateForeground(bus as any, api, request(), { timeoutMs: 1000, signal: controller.signal }),
+    (error: unknown) => error instanceof DelegationClientError && error.code === "DELEGATION_ABORTED"
+      && error.details.requestEmitted === false,
+  );
+  assert.equal(bus.emitted.filter((entry) => entry.channel === "request").length, 0);
+  assert.equal(bus.emitted.filter((entry) => entry.channel === "cancel").length, 0);
+  assert.equal(bus.listenerCount(), 0);
+});
+
+test("response mismatch after valid start/update preserves conservative emitted child evidence", async () => {
+  const bus = new Bus();
+  bus.on("request", () => queueMicrotask(() => {
+    bus.emit("started", same);
+    bus.emit("update", { ...same, runId: "child-owned", currentTool: "edit", recentTools: [{ tool: "edit", args: "x" }] });
+    bus.emit("response", { ...same, ownerRunId: "attacker", status: "failed", runId: "child-owned" });
+  }));
+  await assert.rejects(delegateForeground(bus as any, api, request(), { timeoutMs: 1000 }), (error: unknown) => {
+    assert.ok(error instanceof DelegationClientError);
+    assert.equal(error.code, "CORRELATION_MISMATCH");
+    assert.equal(error.details.requestEmitted, true);
+    assert.deepEqual(error.details.observedChildRunIds, ["child-owned"]);
+    assert.equal((error.details.updates as unknown[]).length, 1);
+    return true;
+  });
+});
+
+test("emit throw is conservatively reported as attempted emission", async () => {
+  const bus = new Bus();
+  bus.on("request", () => { throw new Error("listener failed after observation"); });
+  await assert.rejects(delegateForeground(bus as any, api, request(), { timeoutMs: 1000 }), (error: unknown) => {
+    assert.ok(error instanceof DelegationClientError);
+    assert.equal(error.code, "REQUEST_EMIT_FAILED");
+    assert.equal(error.details.requestEmitted, true);
+    return true;
+  });
+});
+
 test("timeout emits exact cancellation and unsubscribes", async () => {
   const bus = new Bus();
   await assert.rejects(

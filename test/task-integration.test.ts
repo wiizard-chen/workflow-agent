@@ -56,10 +56,10 @@ function devChanges(f: ReturnType<typeof fixture>): void {
   fs.writeFileSync(path.join(f.worktree, "binary.bin"), Buffer.from([9, 0, 8, 0, 7, 255, 6, 0, 5]));
 }
 
-function spawnGit(cwd: string, args: string[], env?: NodeJS.ProcessEnv): IntegrationGitResult {
+function spawnGit(cwd: string, args: string[], env?: NodeJS.ProcessEnv, input?: Buffer): IntegrationGitResult {
   const result = spawnSync("git", ["-C", cwd, ...args], {
-    env: env ? { ...process.env, ...env } : process.env,
-    encoding: "buffer", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 128 * 1024 * 1024,
+    env: env ? { ...process.env, ...env } : process.env, input,
+    encoding: "buffer", stdio: [input ? "pipe" : "ignore", "pipe", "pipe"], maxBuffer: 128 * 1024 * 1024,
   });
   return {
     status: result.status ?? 1,
@@ -70,9 +70,9 @@ function spawnGit(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Integra
 
 function deps(input: { calls?: Array<{ args: string[]; env?: NodeJS.ProcessEnv }>; beforeStep?: (step: string) => void; comments?: string[]; assignments?: string[] } = {}): Partial<TaskIntegrationDeps> {
   return {
-    git: (cwd, args, env) => {
+    git: (cwd, args, env, stdin) => {
       input.calls?.push({ args: [...args], env });
-      return spawnGit(cwd, args, env);
+      return spawnGit(cwd, args, env, stdin);
     },
     beforeStep: input.beforeStep,
     comment: (_repo, _task, text) => input.comments?.push(text),
@@ -113,8 +113,28 @@ test("captures tracked/untracked/binary changes with a temporary index, restores
     assert.equal(addAllCalls.length, 1);
     assert.ok(addAllCalls[0].env?.GIT_INDEX_FILE?.endsWith("capture.index"));
     assert.equal(calls.some((call) => call.args[0] === "am"), false);
-    assert.equal(calls.some((call) => call.args[0] === "apply" && call.args[1] === "--check"), true);
-    assert.equal(calls.some((call) => call.args[0] === "apply" && call.args[1] === "--index"), true);
+    assert.equal(calls.some((call) => call.args[0] === "apply" && call.args[1] === "--check" && call.args[2] === "-"), true);
+    assert.equal(calls.some((call) => call.args[0] === "apply" && call.args[1] === "--index" && call.args[2] === "-"), true);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("two repair integrations are forward-only and each new commit parents the current clean HEAD", () => {
+  const f = fixture("epic-forward-repair");
+  try {
+    const first = awaitingRun(f, `${f.epicId}.1`, ["tracked.txt"]);
+    fs.writeFileSync(path.join(f.worktree, "tracked.txt"), "round one\n");
+    const integrated1 = integrateCompletedDevRun(f.context, first, deps());
+    assert.equal(gitText(f.worktree, "rev-parse", `${integrated1.manifest.commitSha}^`), first.baseCommit);
+
+    const artifactDir = path.join(f.context.runsRoot, "repair-run"); fs.mkdirSync(artifactDir);
+    let second = createPaneRunState(f.context, { runId: "repair-run", taskId: first.taskId, kind: "dev", agent: "pi-workflow.dev", baseCommit: integrated1.manifest.commitSha, artifactDir });
+    writePaneRunState(f.context, second); second = updatePaneRunState(f.context, second, { status: "awaiting-integration", childRunId: "child-2" });
+    fs.writeFileSync(path.join(artifactDir, "result.json"), JSON.stringify({ mode: "v2-pane-no-commit", taskId: first.taskId, baselineSha: integrated1.manifest.commitSha, workingTreeHead: integrated1.manifest.commitSha, filesChanged: ["tracked.txt"], verifyPassed: true, verifyCommand: "npm test", verifyOutput: "pass", commitSha: null, residualRisks: [] }, null, 2));
+    fs.writeFileSync(path.join(f.worktree, "tracked.txt"), "round two\n");
+    const integrated2 = integrateCompletedDevRun(f.context, second, deps());
+    assert.equal(integrated2.manifest.baseCommit, integrated1.manifest.commitSha);
+    assert.equal(gitText(f.worktree, "rev-parse", `${integrated2.manifest.commitSha}^`), integrated1.manifest.commitSha);
+    assert.equal(gitText(f.worktree, "rev-list", "--count", `${first.baseCommit}..${integrated2.manifest.commitSha}`), "2");
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
@@ -239,11 +259,44 @@ test("unsafe workflow-owned changed paths fail before capture and remain for par
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
+test("post-commit Beads failures retain integration-failed scene and typed root phase", () => {
+  for (const phase of ["comment", "assignment"] as const) {
+    const f = fixture(`epic-beads-${phase}`);
+    try {
+      const state = awaitingRun(f, undefined, ["tracked.txt"]); fs.writeFileSync(path.join(f.worktree, "tracked.txt"), `${phase}\n`);
+      assert.throws(() => integrateCompletedDevRun(f.context, state, {
+        ...deps(),
+        comment: () => { if (phase === "comment") throw new Error("comment unavailable"); },
+        assignReviewer: () => { if (phase === "assignment") throw new Error("assignment unavailable"); },
+      }), (error: unknown) => {
+        assert.equal((error as any).rootClass, "beads-finalization");
+        assert.equal((error as any).phase, phase === "comment" ? "beads-comment" : "beads-assignment");
+        return true;
+      });
+      const persisted = readPaneRunState(f.context);
+      assert.equal(persisted?.status, "integration-failed");
+      assert.ok(persisted?.commitSha);
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }
+});
+
+test("symlinked dev result is rejected before capture without cleanup", () => {
+  const f = fixture("epic-result-symlink");
+  try {
+    const state = awaitingRun(f, undefined, ["tracked.txt"]); const resultPath = path.join(state.artifactDir, "result.json");
+    const target = path.join(f.root, "outside-result.json"); fs.renameSync(resultPath, target); fs.symlinkSync(target, resultPath);
+    fs.writeFileSync(path.join(f.worktree, "tracked.txt"), "preserve\n");
+    assert.throws(() => integrateCompletedDevRun(f.context, state, deps()), /no-follow|canonical/);
+    assert.equal(fs.readFileSync(path.join(f.worktree, "tracked.txt"), "utf8"), "preserve\n");
+    assert.equal(readPaneRunState(f.context)?.status, "partial-cleanup");
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
 test("integration source never uses git am or real-index add -A capture", () => {
   const source = fs.readFileSync(path.resolve(import.meta.dirname, "../extensions/workflow/task-integration.ts"), "utf8");
   assert.doesNotMatch(source, /\["am"\]|git am/);
   assert.match(source, /GIT_INDEX_FILE/);
-  assert.match(source, /\["apply", "--check", patchPath\]/);
-  assert.match(source, /\["apply", "--index", patchPath\]/);
+  assert.match(source, /\["apply", "--check", "-"\][\s\S]*patch/);
+  assert.match(source, /\["apply", "--index", "-"\][\s\S]*patch/);
   assert.match(source, /\["diff", "--cached", "--check"\]/);
 });

@@ -42,6 +42,12 @@ export interface PaneRunState {
   artifactDir: string;
   startedAt: string;
   updatedAt: string;
+  controllerAttemptId?: string;
+  taskReviewBaseline?: string;
+  previousReviewPath?: string;
+  previousReviewSha256?: string;
+  integrationManifestSha256?: string;
+  reviewResultSha256?: string;
   childRunId?: string;
   commitSha?: string;
   patchPath?: string;
@@ -175,6 +181,14 @@ function validState(value: unknown, context: PaneExecutionContext): value is Pan
     && typeof state.artifactDir === "string" && path.isAbsolute(state.artifactDir)
     && pathWithin(canonicalFuture(state.artifactDir), canonicalFuture(context.runsRoot))
     && canonicalFuture(state.artifactDir) !== canonicalFuture(context.runsRoot)
+    && validOptionalId(state.controllerAttemptId)
+    && (state.taskReviewBaseline === undefined || (typeof state.taskReviewBaseline === "string" && /^[0-9a-f]{40}$/.test(state.taskReviewBaseline)))
+    && (state.previousReviewPath === undefined || (typeof state.previousReviewPath === "string" && path.isAbsolute(state.previousReviewPath)
+      && pathWithin(canonicalFuture(state.previousReviewPath), canonicalFuture(context.runsRoot))))
+    && (state.previousReviewSha256 === undefined || (typeof state.previousReviewSha256 === "string" && /^[0-9a-f]{64}$/.test(state.previousReviewSha256)))
+    && ((state.previousReviewPath === undefined) === (state.previousReviewSha256 === undefined))
+    && (state.integrationManifestSha256 === undefined || (typeof state.integrationManifestSha256 === "string" && /^[0-9a-f]{64}$/.test(state.integrationManifestSha256)))
+    && (state.reviewResultSha256 === undefined || (typeof state.reviewResultSha256 === "string" && /^[0-9a-f]{64}$/.test(state.reviewResultSha256)))
     && validOptionalId(state.childRunId)
     && (state.commitSha === undefined || (typeof state.commitSha === "string" && /^[0-9a-f]{40}$/.test(state.commitSha)))
     && (state.patchPath === undefined || (typeof state.patchPath === "string" && path.isAbsolute(state.patchPath)
@@ -243,7 +257,11 @@ function immutableRunMetadataMatches(current: PaneRunState, next: PaneRunState):
     && current.repositoryRoot === next.repositoryRoot
     && current.baseCommit === next.baseCommit
     && current.artifactDir === next.artifactDir
-    && current.startedAt === next.startedAt;
+    && current.startedAt === next.startedAt
+    && current.controllerAttemptId === next.controllerAttemptId
+    && current.taskReviewBaseline === next.taskReviewBaseline
+    && current.previousReviewPath === next.previousReviewPath
+    && current.previousReviewSha256 === next.previousReviewSha256;
 }
 
 function allowedTransition(from: PaneRunStatus, to: PaneRunStatus): boolean {
@@ -330,7 +348,8 @@ export function paneRunBlocksClose(state: PaneRunState | undefined): boolean {
 
 export function createPaneRunState(
   context: PaneExecutionContext,
-  input: Pick<PaneRunState, "runId" | "taskId" | "kind" | "agent" | "baseCommit" | "artifactDir">,
+  input: Pick<PaneRunState, "runId" | "taskId" | "kind" | "agent" | "baseCommit" | "artifactDir">
+    & Partial<Pick<PaneRunState, "controllerAttemptId" | "taskReviewBaseline" | "previousReviewPath" | "previousReviewSha256">>,
 ): PaneRunState {
   const now = new Date().toISOString();
   return {
@@ -347,6 +366,10 @@ export function createPaneRunState(
     repositoryRoot: context.repositoryRoot,
     baseCommit: input.baseCommit,
     artifactDir: input.artifactDir,
+    ...(input.controllerAttemptId === undefined ? {} : { controllerAttemptId: input.controllerAttemptId }),
+    ...(input.taskReviewBaseline === undefined ? {} : { taskReviewBaseline: input.taskReviewBaseline }),
+    ...(input.previousReviewPath === undefined ? {} : { previousReviewPath: input.previousReviewPath }),
+    ...(input.previousReviewSha256 === undefined ? {} : { previousReviewSha256: input.previousReviewSha256 }),
     startedAt: now,
     updatedAt: now,
   };
@@ -355,7 +378,9 @@ export function createPaneRunState(
 export function updatePaneRunState(
   context: PaneExecutionContext,
   state: PaneRunState,
-  patch: Partial<Pick<PaneRunState, "status" | "childRunId" | "commitSha" | "patchPath" | "error">>,
+  patch: Partial<Pick<PaneRunState,
+    "status" | "childRunId" | "commitSha" | "patchPath" | "error" | "integrationManifestSha256" | "reviewResultSha256"
+  >>,
 ): PaneRunState {
   const next = { ...state, ...patch, revision: state.revision + 1, updatedAt: new Date().toISOString() };
   writePaneRunState(context, next);

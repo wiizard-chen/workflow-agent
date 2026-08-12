@@ -9,6 +9,7 @@ export interface V2DevTaskPromptInput {
   artifactBoundary: string;
   verifyCommand: string;
   retryFeedback?: string[];
+  controllerAttemptId?: string;
 }
 
 function required(label: string, value: string): string {
@@ -26,6 +27,7 @@ export function buildV2DevTaskPrompt(input: V2DevTaskPromptInput): string {
   const specPath = required("specPath", input.specPath);
   const artifactBoundary = required("artifactBoundary", input.artifactBoundary);
   const verifyCommand = required("verifyCommand", input.verifyCommand);
+  const controllerAttemptId = input.controllerAttemptId === undefined ? undefined : required("controllerAttemptId", input.controllerAttemptId);
   if (!/^[0-9a-f]{40}$/.test(baselineSha)) throw new Error("baselineSha must be a full lowercase Git SHA");
 
   const retry = (input.retryFeedback ?? []).map((line) => line.trim()).filter(Boolean);
@@ -40,6 +42,7 @@ export function buildV2DevTaskPrompt(input: V2DevTaskPromptInput): string {
     `- specPath: ${specPath}`,
     `- artifactBoundary: ${artifactBoundary}`,
     `- verifyCommand: ${verifyCommand}`,
+    ...(controllerAttemptId ? [`- controllerAttemptId: ${controllerAttemptId}`] : []),
     "Implement only this task in expectedCwd. Read specPath before editing. Do not write under .workflow, .beads, .pi-subagents, or artifactBoundary; those are owned by the workflow controller.",
     "Before your first write, prove the canonical cwd and HEAD exactly match expectedCwd and baselineSha. Stop without modifying files if either differs.",
     "Do not stage, commit, reset, clean, checkout, switch, restore, stash, merge, rebase, cherry-pick, or amend. Return the V2 structured result as your final response; commitSha must be null.",

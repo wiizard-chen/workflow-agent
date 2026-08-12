@@ -31,6 +31,7 @@ export interface DelegationUpdate extends DelegationStarted {
   currentToolArgs?: string;
   recentOutput?: string;
   recentOutputLines?: string[];
+  recentTools?: Array<{ tool: string; args: string }>;
   model?: string;
   toolCount?: number;
   durationMs?: number;
@@ -110,6 +111,7 @@ export async function delegateForeground(
   let started: DelegationStarted | undefined;
   let settled = false;
   let timeout: NodeJS.Timeout | undefined;
+  let requestEmitted = false;
   const unsubscribers: Array<() => void> = [];
 
   return await new Promise<DelegationReceipt>((resolve, reject) => {
@@ -120,13 +122,25 @@ export async function delegateForeground(
       for (const unsubscribe of unsubscribers.splice(0)) unsubscribe();
       options.signal?.removeEventListener("abort", onAbort);
     };
+    const evidence = (relevantPayload?: unknown): Record<string, unknown> => ({
+      requestEmitted,
+      ...(started ? { started } : {}),
+      updates: [...updates],
+      observedChildRunIds: [...new Set([
+        ...updates.map((update) => update.runId),
+        typeof record(relevantPayload)?.runId === "string" ? record(relevantPayload)!.runId as string : undefined,
+      ].filter((value): value is string => !!value))],
+      ...(relevantPayload === undefined ? {} : { relevantPayload }),
+    });
     const fail = (error: Error): void => { cleanup(); reject(error); };
+    const clientFailure = (code: string, message: string, relevantPayload?: unknown): void =>
+      fail(new DelegationClientError(code, message, evidence(relevantPayload)));
     const cancel = (): void => api && events.emit(api.SUBAGENT_DELEGATION_CANCEL_EVENT, {
       requestId: request.requestId, ownerRunId: request.ownerRunId, nodeId: request.nodeId,
     });
     const onAbort = (): void => {
       cancel();
-      fail(new DelegationClientError("DELEGATION_ABORTED", `Delegation ${request.requestId} was aborted`));
+      clientFailure("DELEGATION_ABORTED", `Delegation ${request.requestId} was aborted`);
     };
     const subscribe = (channel: string, handler: (data: unknown) => void): void => {
       unsubscribers.push(events.on(channel, handler));
@@ -136,11 +150,11 @@ export async function delegateForeground(
       const actual = identity(data);
       if (actual.requestId !== request.requestId) return;
       if (!exactIdentity(data, request)) {
-        fail(new DelegationClientError("CORRELATION_MISMATCH", "Delegation started identity mismatch", { expected: request, actual }));
+        clientFailure("CORRELATION_MISMATCH", "Delegation started identity mismatch", data);
         return;
       }
       if (started) {
-        fail(new DelegationClientError("DUPLICATE_STARTED", `Delegation ${request.requestId} emitted started twice`));
+        clientFailure("DUPLICATE_STARTED", `Delegation ${request.requestId} emitted started twice`, data);
         return;
       }
       started = data as DelegationStarted;
@@ -150,11 +164,11 @@ export async function delegateForeground(
       const actual = identity(data);
       if (actual.requestId !== request.requestId) return;
       if (!exactIdentity(data, request)) {
-        fail(new DelegationClientError("CORRELATION_MISMATCH", "Delegation update identity mismatch", { expected: request, actual }));
+        clientFailure("CORRELATION_MISMATCH", "Delegation update identity mismatch", data);
         return;
       }
       if (!started) {
-        fail(new DelegationClientError("UPDATE_BEFORE_STARTED", `Delegation ${request.requestId} updated before started`));
+        clientFailure("UPDATE_BEFORE_STARTED", `Delegation ${request.requestId} updated before started`, data);
         return;
       }
       updates.push(data as DelegationUpdate);
@@ -165,11 +179,11 @@ export async function delegateForeground(
       const actual = identity(data);
       if (actual.requestId !== request.requestId) return;
       if (!exactIdentity(data, request)) {
-        fail(new DelegationClientError("CORRELATION_MISMATCH", "Delegation response identity mismatch", { expected: request, actual }));
+        clientFailure("CORRELATION_MISMATCH", "Delegation response identity mismatch", data);
         return;
       }
       if (item?.status !== "invalid_request" && !started) {
-        fail(new DelegationClientError("RESPONSE_BEFORE_STARTED", `Delegation ${request.requestId} responded before started`));
+        clientFailure("RESPONSE_BEFORE_STARTED", `Delegation ${request.requestId} responded before started`, data);
         return;
       }
       cleanup();
@@ -177,14 +191,23 @@ export async function delegateForeground(
     });
 
     options.signal?.addEventListener("abort", onAbort, { once: true });
+    if (options.signal?.aborted) {
+      clientFailure("DELEGATION_ABORTED", `Delegation ${request.requestId} was aborted before request emission`);
+      return;
+    }
     timeout = setTimeout(() => {
       cancel();
-      fail(new DelegationClientError("DELEGATION_TIMEOUT", `Delegation ${request.requestId} exceeded ${timeoutMs}ms`));
+      clientFailure("DELEGATION_TIMEOUT", `Delegation ${request.requestId} exceeded ${timeoutMs}ms`);
     }, timeoutMs);
     try {
+      if (options.signal?.aborted) {
+        clientFailure("DELEGATION_ABORTED", `Delegation ${request.requestId} was aborted before request emission`);
+        return;
+      }
+      requestEmitted = true;
       events.emit(api.SUBAGENT_DELEGATION_REQUEST_EVENT, request);
     } catch (error) {
-      fail(new DelegationClientError("REQUEST_EMIT_FAILED", `Cannot emit delegation request:${(error as Error).message}`));
+      clientFailure("REQUEST_EMIT_FAILED", `Cannot emit delegation request:${(error as Error).message}`, error instanceof Error ? { name: error.name, message: error.message } : String(error));
     }
   });
 }
