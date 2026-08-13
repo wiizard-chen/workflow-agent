@@ -105,6 +105,15 @@ function materializeExactPiSubagentsSnapshot(root, sourceCheckout) {
     trackedHashes.push({ path: relative, gitBlob: expectedOid, mode });
   }
   installExactPinnedDependencies(piSubagentsRoot, committedLockSha256);
+  run("git", ["init", "--quiet", piSubagentsRoot], root);
+  run("git", ["-C", piSubagentsRoot, "config", "core.autocrlf", "false"], root);
+  run("git", ["-C", piSubagentsRoot, "config", "core.filemode", "true"], root);
+  run("git", ["-C", piSubagentsRoot, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", sourceCheckout, PINNED_PI_SUBAGENTS_COMMIT], root);
+  run("git", ["-C", piSubagentsRoot, "update-ref", "--no-deref", "HEAD", PINNED_PI_SUBAGENTS_COMMIT], root);
+  run("git", ["-C", piSubagentsRoot, "read-tree", PINNED_PI_SUBAGENTS_COMMIT], root);
+  assert.equal(run("git", ["-C", piSubagentsRoot, "rev-parse", "HEAD"], root).stdout.trim(), PINNED_PI_SUBAGENTS_COMMIT);
+  assert.equal(run("git", ["-C", piSubagentsRoot, "status", "--porcelain=v1", "--untracked-files=all"], root).stdout.trim(), "", "isolated pinned checkout must be clean");
+  assert.equal(fs.existsSync(path.join(piSubagentsRoot, ".git", "objects", "info", "alternates")), false, "isolated pinned checkout must own exact commit objects");
   return { piSubagentsRoot, committedLockSha256, trackedEntries: entries, trackedHashes };
 }
 function configureIsolatedPiHome(root, sourceRoot) {

@@ -61,6 +61,11 @@ test("E41 smoke binds every pane Pi launch to an isolated source-provenance home
   assert.match(source, /installExactPinnedDependencies/);
   assert.match(source, /npm_config_offline/);
   assert.match(source, /npm_config_ignore_scripts/);
+  assert.match(source, /\["-C", piSubagentsRoot, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", sourceCheckout, PINNED_PI_SUBAGENTS_COMMIT\]/);
+  assert.match(source, /\["-C", piSubagentsRoot, "update-ref", "--no-deref", "HEAD", PINNED_PI_SUBAGENTS_COMMIT\]/);
+  assert.match(source, /\["-C", piSubagentsRoot, "read-tree", PINNED_PI_SUBAGENTS_COMMIT\]/);
+  assert.match(source, /isolated pinned checkout must be clean/);
+  assert.match(source, /isolated pinned checkout must own exact commit objects/);
   assert.match(source, /trackedHashes/);
   assert.match(source, /committedLockSha256/);
   assert.doesNotMatch(source, /fs\.readFileSync\(path\.join\(sourceCheckout, "package-lock\.json"\)/);
