@@ -23,7 +23,7 @@ This receipt is the durable structure for E41.6. It must only be marked PASS aft
     "pi": "<actual>",
     "herdr": "<actual>",
     "piSubagentsPackage": "<actual>",
-    "piSubagentsCommit": "e51eed7c2d2c69e38b03ef95423dc321b5034b5b",
+    "piSubagentsCommit": "4a6928a11ee45fb3c26edc945b5ef4dd4f2a9b35",
     "projectPanesApi": "<actual>"
   },
   "fixture": { "epicId": "<id>", "branch": "<branch>", "prdSha256": "<sha256>" },
@@ -50,4 +50,4 @@ Required deterministic commands include `npm run test:e41-static`, `npm run test
 
 ## Residual constraints
 
-macOS `sandbox-exec` is required for final verification; the receipt is tied to Pi `0.84.1`, Herdr `0.8.0`, and fork commit `e51eed7c2d2c69e38b03ef95423dc321b5034b5b`. That fork commit is a direct descendant of the historical project-pane pin and adds only the public structured-delegation `mission:false` contract plus its tests. The product remains local single-user `maxParallelTasks=1`. E41 remains foreground and visible, never a daemon/background scheduler. It does not alter target V2 authority, migration, GitHub, release, or workflowd design, and does not include E42 PRD revision.
+macOS `sandbox-exec` is required for final verification; the receipt is tied to Pi `0.84.1`, Herdr `0.8.0`, and fork commit `4a6928a11ee45fb3c26edc945b5ef4dd4f2a9b35`. That fork commit is a direct descendant of the historical project-pane pin and adds only the public structured-delegation `mission:false` contract plus its tests. The product remains local single-user `maxParallelTasks=1`. E41 remains foreground and visible, never a daemon/background scheduler. It does not alter target V2 authority, migration, GitHub, release, or workflowd design, and does not include E42 PRD revision.

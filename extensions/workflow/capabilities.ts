@@ -370,6 +370,7 @@ export interface FinalReviewerBaseProjection {
   capabilityAudit: { effectiveTools: string[]; extensionsDenied: boolean };
   capabilityCeiling: { allowedTools: string[]; allowedAgents: string[]; denyExtensions: boolean; sources: string[] };
   outputSchema: unknown;
+  mission: false;
 }
 export type FinalReviewerBasePreflightResult =
   | { ok: true; baseLaunchContractDigest: string; basePreflightProjection: FinalReviewerBaseProjection; basePreflightProjectionDigest: string }
@@ -410,9 +411,10 @@ export async function validateFinalReviewerBasePreflight(
     || typeof input?.ownerRunId !== "string" || !input.ownerRunId || typeof input?.nodeId !== "string" || !input.nodeId
     || !Number.isFinite(input?.timeoutMs) || input.timeoutMs <= 0) return { ok: false, error: "final-reviewer actual DelegationRequest envelope drift" };
   const result = await resolveSubagentLaunchContract({ agent: input.agent, cwd: input.cwd, task: input.task, context: input.context, output: false,
-    outputSchema: schema, model: input.model, thinking: input.thinking, artifacts: input.artifacts, runId: input.requestId, capabilityCeiling });
+    outputSchema: schema, model: input.model, thinking: input.thinking, artifacts: input.artifacts, mission: input.mission, runId: input.requestId, capabilityCeiling });
   if (!result.ok) return { ok: false, error: `final-reviewer base preflight 失败:${result.message}` };
   const contract = result.contract;
+  if (contract.mission !== false) return { ok: false, error: "final-reviewer resolved mission=false drift" };
   const trustedBundledSource = contract.agent.source === "project" || contract.agent.source === "package";
   if (!trustedBundledSource || path.resolve(contract.agent.filePath) !== path.resolve(expected.agentFile)) return { ok: false, error: `final-reviewer agent source drift:${contract.agent.source} (${contract.agent.filePath})` };
   const effectiveModel = contract.model === `${expected.model}:${expected.effort}` ? expected.model : contract.model;
@@ -444,6 +446,7 @@ export async function validateFinalReviewerBasePreflight(
     capabilityAudit: { effectiveTools: [...(contract.tools.capabilityAudit?.effectiveTools ?? [])].sort(), extensionsDenied: contract.tools.capabilityAudit?.extensionsDenied === true },
     capabilityCeiling: { allowedTools: [...capabilityCeiling.allowedTools], allowedAgents: [...capabilityCeiling.allowedAgents], denyExtensions: capabilityCeiling.denyExtensions === true, sources: [...capabilityCeiling.sources].sort() },
     outputSchema: schema,
+    mission: false,
   };
   return { ok: true, baseLaunchContractDigest: contract.launchContractDigest, basePreflightProjection: projection, basePreflightProjectionDigest: finalReviewerBaseProjectionDigest(projection) };
 }

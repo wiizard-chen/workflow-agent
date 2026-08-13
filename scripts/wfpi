@@ -26,7 +26,7 @@ fi
 
 EXT_DIR="$AGENT_HOME/extensions"
 WORKFLOW_TS="$EXT_DIR/workflow.ts"
-PI_SUBAGENTS_PIN="e51eed7c2d2c69e38b03ef95423dc321b5034b5b"
+PI_SUBAGENTS_PIN="4a6928a11ee45fb3c26edc945b5ef4dd4f2a9b35"
 PI_SUBAGENTS_SOURCE="git:github.com/wiizard-chen/pi-subagents@${PI_SUBAGENTS_PIN}"
 
 # 校验 extension 存在

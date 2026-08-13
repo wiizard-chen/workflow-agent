@@ -1,6 +1,6 @@
 {
   "packages": [
-    "git:github.com/wiizard-chen/pi-subagents@e51eed7c2d2c69e38b03ef95423dc321b5034b5b",
+    "git:github.com/wiizard-chen/pi-subagents@4a6928a11ee45fb3c26edc945b5ef4dd4f2a9b35",
     "npm:pi-web-access",
     "git:github.com/scaryrawr/pi-mcp"
   ],
