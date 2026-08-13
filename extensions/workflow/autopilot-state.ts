@@ -648,7 +648,7 @@ function validateFinalEvidence(value: unknown, context: AutopilotContext, expect
     }
     if (request.requestId !== reviewReceipt.requestId || request.ownerRunId !== verifyReceipt.controllerAttemptId || request.nodeId !== `final-review:${context.epicId}:${reviewReceipt.runId}`
       || request.agent !== reviewReceipt.agent || request.context !== "fresh" || request.cwd !== context.worktreePath || request.model !== reviewReceipt.model || request.thinking !== reviewReceipt.effort
-      || request.artifacts !== false || !isRecord(request.result) || request.result.kind !== "structured"
+      || request.artifacts !== false || request.mission !== false || !isRecord(request.result) || request.result.kind !== "structured"
       || launch.schemaVersion !== 2 || launch.kind !== "final-reviewer-launch-contract" || launch.baseLaunchContractDigest !== reviewReceipt.baseLaunchContractDigest
       || launch.publicRecomputedLaunchContractDigest !== reviewReceipt.actualLaunchContractDigest
       || launch.baseLaunchContractDigest !== reviewReceipt.actualLaunchContractDigest
@@ -664,7 +664,7 @@ function validateFinalEvidence(value: unknown, context: AutopilotContext, expect
     if (projection.runId !== request.requestId || projection.agent.source !== "project"
       || projection.agent.filePath !== path.resolve(path.join(path.dirname(new URL(import.meta.url).pathname), "..", "..", ".pi", "agents", "final-reviewer.md"))
       || projection.context !== "fresh" || projection.model !== reviewReceipt.model || projection.thinking !== reviewReceipt.effort
-      || projection.roots.cwd !== context.worktreePath || projection.roots.outputPath !== null
+      || projection.mission !== false || projection.roots.cwd !== context.worktreePath || projection.roots.outputPath !== null
       || canonicalEvidenceJson(projection.effectiveTools) !== canonicalEvidenceJson(["find", "grep", "ls", "read", "structured_output"])
       || canonicalEvidenceJson(projection.internalTools) !== canonicalEvidenceJson(["structured_output"])
       || projection.configuredExtensions.length !== 0 || projection.toolExtensionPaths.length !== 0 || projection.effectiveMcpTools.length !== 0

@@ -13,7 +13,7 @@ import { nextAutopilotState, readAutopilotState, validateAutopilotState, validat
 import { clearFinalReviewerCapabilityCeiling, clearOrphanedFinalReviewerCapabilityCeilings, registerFinalReviewerCapabilityCeiling, validateFinalReviewerBasePreflight, finalReviewerBaseProjectionDigest } from "../extensions/workflow/capabilities.ts";
 import { DelegationClientError } from "../extensions/workflow/delegation-client.ts";
 import { runDeliveryFinalVerification } from "../extensions/workflow/delivery-verification.ts";
-import { captureDeliveryRuntimeAuthority } from "../extensions/workflow/delivery-authority.ts";
+import { captureDeliveryRuntimeAuthority, canonicalEvidenceDigest } from "../extensions/workflow/delivery-authority.ts";
 import { assertFinalReviewerRuntimeBoundary } from "../extensions/workflow/runtime.ts";
 import { parseVerifyCommand, executeVerifyCommands, resolveVerifyPlan, createVerifySandboxProfile } from "../extensions/workflow/verify-command.ts";
 import { readPaneVerifyConfigSnapshot, withPaneConfigLease, writePaneVerifyCommand } from "../extensions/workflow/pane-config.ts";
@@ -543,6 +543,24 @@ test("delivery final verification writes exact immutable diff/verify/review evid
     ]) {
       const changed = JSON.parse(originalReview); mutate(changed); rewriteEvidence(result.evidence!.review!.path!, changed, complete.finalEvidence!.review!);
       assert.throws(() => validateAutopilotState(complete, f.context)); fs.writeFileSync(result.evidence!.review!.path!, originalReview); complete.finalEvidence!.review!.sha256 = sha(Buffer.from(originalReview));
+    }
+    for (const mode of ["request-mission", "projection-mission"] as const) {
+      const requestPath = path.join(path.dirname(result.evidence!.review!.path!), "request.json");
+      const launchPath = path.join(path.dirname(result.evidence!.review!.path!), "launch-contract.json");
+      const originalRequest = fs.readFileSync(requestPath, "utf8"); const originalLaunch = fs.readFileSync(launchPath, "utf8");
+      const changedReview = JSON.parse(originalReview); const changedRequest = JSON.parse(originalRequest); const changedLaunch = JSON.parse(originalLaunch);
+      if (mode === "request-mission") delete changedRequest.mission;
+      else {
+        delete changedLaunch.basePreflightProjection.mission; delete changedLaunch.resolvedContractProjection.mission;
+        changedLaunch.basePreflightProjectionDigest = finalReviewerBaseProjectionDigest(changedLaunch.basePreflightProjection);
+        changedLaunch.resolvedContractProjectionDigest = finalReviewerBaseProjectionDigest(changedLaunch.resolvedContractProjection);
+        changedReview.basePreflightProjectionDigest = changedLaunch.basePreflightProjectionDigest;
+      }
+      fs.writeFileSync(requestPath, `${JSON.stringify(changedRequest, null, 2)}\n`); fs.writeFileSync(launchPath, `${JSON.stringify(changedLaunch, null, 2)}\n`);
+      changedReview.requestSha256 = sha(fs.readFileSync(requestPath)); changedReview.requestProjectionDigest = canonicalEvidenceDigest(changedRequest);
+      changedReview.launchContractSha256 = sha(fs.readFileSync(launchPath)); rewriteEvidence(result.evidence!.review!.path!, changedReview, complete.finalEvidence!.review!);
+      assert.throws(() => validateAutopilotState(complete, f.context));
+      fs.writeFileSync(requestPath, originalRequest); fs.writeFileSync(launchPath, originalLaunch); fs.writeFileSync(result.evidence!.review!.path!, originalReview); complete.finalEvidence!.review!.sha256 = sha(Buffer.from(originalReview));
     }
     fs.appendFileSync(verify.diffPath, "tamper\n");
     assert.throws(() => validateAutopilotState(complete, f.context), /SHA-256 drift/);
