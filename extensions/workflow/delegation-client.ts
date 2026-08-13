@@ -229,6 +229,7 @@ export async function delegateForeground(
         if (settled || options.signal?.aborted) return;
         if (!preflight?.ok) throw new Error(`Delegation request-bound launch preflight failed:${preflight?.message ?? "unknown"}`);
         bindLaunchProof(emittedRequest, preflight.contract, preflightInput);
+        if (settled || options.signal?.aborted) return;
         requestEmitted = true;
         events.emit(api.SUBAGENT_DELEGATION_REQUEST_EVENT, emittedRequest);
       } catch (error) {
