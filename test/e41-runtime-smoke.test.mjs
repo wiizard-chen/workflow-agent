@@ -59,6 +59,26 @@ test("E41 smoke binds every pane Pi launch to an isolated source-provenance home
   assert.doesNotMatch(source, /--approve|approve: true/);
 });
 
+test("E41 smoke binds the visible project pane to the disposable isolated wrapper", () => {
+  assert.match(source, /function shellQuote\(value\)/);
+  assert.match(source, /const wrapper = path\.join\(root, "pi-wrapper"\)/);
+  assert.match(source, /export PI_CODING_AGENT_DIR=/);
+  assert.match(source, /export PI_CODING_AGENT_SESSION_DIR=/);
+  assert.match(source, /export WF_PI_SUBAGENTS_ROOT=/);
+  assert.match(source, /export PI_SUBAGENT_PI_BINARY=/);
+  assert.match(source, /export PI_OFFLINE=1/);
+  assert.match(source, /export WF_PI_RUNTIME_VERSION=/);
+  assert.match(source, /exec .*globalPi/);
+  assert.match(source, /fs\.chmodSync\(wrapper, 0o700\)/);
+  assert.match(source, /assert\.equal\(binding\.command, expectedPaneCommand/);
+  assert.match(source, /assert\.notEqual\(binding\.command, shellQuote\(globalPi\)/);
+  assert.match(source, /paneBindingCommand: binding\.command/);
+  assert.match(source, /sha256: wrapperReceipt\.sha256/);
+  assert.match(source, /bytes: wrapperReceipt\.bytes/);
+  assert.match(source, /mode: "0700"/);
+  assert.doesNotMatch(source, /process\.env\.PI_SUBAGENT_PI_BINARY = globalPi/);
+  assert.doesNotMatch(source, /--approve|approve: true/);
+});
 test("E41 smoke proves planning, prepared, completion, graph, evidence, and open-pane guards", () => {
   for (const phrase of ["planning-awaiting-split", "prepared-awaiting-go", "complete-awaiting-close", "exactly two real tasks", "one dependency edge", "pane must remain open before explicit cleanup", "mainAfter, mainBefore", "finalEvidence", "cleanTree(worktreePath)"]) {
     assert.equal(source.includes(phrase), true, `missing runtime assertion: ${phrase}`);
