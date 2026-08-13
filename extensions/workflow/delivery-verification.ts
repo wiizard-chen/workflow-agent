@@ -86,12 +86,12 @@ const defaults: DeliveryFinalVerificationDeps = {
   inspectRun: (context) => inspectPaneTaskRun({
     epicId: context.epicId, branch: context.branch, repositoryRoot: context.repositoryRoot,
     worktreeBase: context.worktreeBase, worktreePath: context.worktreePath, runtimeRoot: context.runtimeRoot,
-    runsRoot: path.join(context.runtimeRoot, "runs"), statePath: path.join(context.runtimeRoot, "active.json"), lockPath: path.join(context.runtimeRoot, "pane.lock"),
+    runsRoot: path.join(context.runtimeRoot, "runs"), statePath: path.join(context.runtimeRoot, "active.json"), lockPath: path.join(context.runtimeRoot, "active.lock"),
   }),
   verifyConfig: (context) => readPaneVerifyConfigSnapshot({
     epicId: context.epicId, branch: context.branch, repositoryRoot: context.repositoryRoot,
     worktreeBase: context.worktreeBase, worktreePath: context.worktreePath, runtimeRoot: context.runtimeRoot,
-    runsRoot: path.join(context.runtimeRoot, "runs"), statePath: path.join(context.runtimeRoot, "active.json"), lockPath: path.join(context.runtimeRoot, "pane.lock"),
+    runsRoot: path.join(context.runtimeRoot, "runs"), statePath: path.join(context.runtimeRoot, "active.json"), lockPath: path.join(context.runtimeRoot, "active.lock"),
   }),
   git: (cwd, args, options) => run("git", ["-C", cwd, ...args], cwd, options?.maxBuffer),
   execute: (cwd, commands, reviewedHead, runtimeRoot) => executeVerifyCommands(cwd, commands, reviewedHead, 2 * 1024 * 1024, runtimeRoot),

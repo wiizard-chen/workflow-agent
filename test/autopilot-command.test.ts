@@ -35,7 +35,7 @@ function fixture() {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wf-controller-")));
   const repo = path.join(root, "repo"); const worktree = path.join(root, "pane"); const runtime = path.join(root, "runtime");
   fs.mkdirSync(repo); fs.mkdirSync(worktree); fs.mkdirSync(runtime);
-  const context: PaneExecutionContext = { epicId: "epic-1", branch: "epic/epic-1", repositoryRoot: repo, worktreeBase: root, worktreePath: worktree, runtimeRoot: runtime, runsRoot: path.join(runtime, "runs"), statePath: path.join(runtime, "active.json"), lockPath: path.join(runtime, "pane.lock") };
+  const context: PaneExecutionContext = { epicId: "epic-1", branch: "epic/epic-1", repositoryRoot: repo, worktreeBase: root, worktreePath: worktree, runtimeRoot: runtime, runsRoot: path.join(runtime, "runs"), statePath: path.join(runtime, "active.json"), lockPath: path.join(runtime, "active.lock") };
   const auto: AutopilotContext = { repositoryRoot: repo, epicId: context.epicId, branch: context.branch, worktreeBase: root, worktreePath: worktree, runtimeRoot: runtime, statePath: path.join(runtime, "autopilot.json"), lockPath: path.join(runtime, "autopilot.lock") };
   const manifest: DeliveryManifest = { schemaVersion: 1, status: "complete", repositoryRoot: repo, epicId: context.epicId, branch: context.branch, worktreePath: worktree, runtimeRoot: runtime, manifestPath: path.join(runtime, "delivery.json"), prdPath: path.join(repo, "prd.md"), prdSha256: HASH, splitManifestPath: path.join(repo, "split.json"), splitSha256: HASH, tasks: [{ id: "task-1", logicalId: "01", title: "task-1", depends_on: [], parallel_safe: false }, { id: "task-2", logicalId: "02", title: "task-2", depends_on: ["01"], parallel_safe: false }], baselineHead: HEAD, assignment: { assignedTaskIds: ["task-1", "task-2"], pendingTaskIds: [] }, startedAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", completedAt: "2026-01-01T00:00:00Z" };
   let state: AutopilotState = { schemaVersion: 1, revision: 3, ownerToken: randomUUID(), phase: "prepared-awaiting-go", repositoryRoot: repo, epicId: context.epicId, branch: context.branch, worktreePath: worktree, prdPath: manifest.prdPath, prdSha256: HASH, planningBaseline: HEAD, deliveryManifestPath: manifest.manifestPath, deliveryManifestSha256: HASH, deliveryBindingSha256: HASH, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" };
@@ -246,8 +246,14 @@ test("continue requires exact dual readback/postflight and preserves same-task f
 });
 
 test("partial continue decision writes immutable receipt without losing original attention evidence", async () => {
-  const f = fixture(); f.state = attention(f); const original = f.state.attention!.evidence[0]; f.deps.latestComment = (_r, id) => id === "task-1" ? "wrong" : f.comments.get(id) ?? "";
-  try { await assert.rejects(continueAutopilot(".", "approve", f.deps, events), /readback failed/); assert.equal(f.state.phase, "awaiting-human"); assert.deepEqual(f.state.attention!.evidence[0], original); assert.equal(f.state.attention!.evidence.at(-1)?.kind, "decision-attempt"); } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  const f = fixture(); f.state = attention(f); const original = f.state.attention!.evidence[0]; let inspectedContext: PaneExecutionContext | undefined;
+  f.deps.latestComment = (_r, id) => id === "task-1" ? "wrong" : f.comments.get(id) ?? "";
+  f.deps.inspectRun = (context) => { inspectedContext = context; return { paneStatus: "absent", statePath: context.statePath }; };
+  try {
+    await assert.rejects(continueAutopilot(".", "approve", f.deps, events), /readback failed/);
+    assert.equal(inspectedContext, f.context);
+    assert.equal(f.state.phase, "awaiting-human"); assert.deepEqual(f.state.attention!.evidence[0], original); assert.equal(f.state.attention!.evidence.at(-1)?.kind, "decision-attempt");
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
 test("stop interleaving at a role boundary is preserved as stop-requested attention", async () => {

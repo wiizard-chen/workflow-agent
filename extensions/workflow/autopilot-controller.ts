@@ -692,6 +692,7 @@ function decisionComment(receiptId: string, decision: string, attention: NonNull
   return `wf-continue-v1:${payload}:${sha256}`;
 }
 function persistPartialDecision(
+  context: PaneExecutionContext,
   auto: AutopilotContext,
   deps: ControllerDeps,
   latest: AutopilotState,
@@ -700,10 +701,8 @@ function persistPartialDecision(
   stage: string,
 ): void {
   const ref = persistReceipt(auto, deps, {
-    kind: "decision-attempt", category: latest.attention!.category, reason: bounded(latest.attention!.reason), paneStatus: deps.inspectRun({
-      epicId: latest.epicId, branch: latest.branch, repositoryRoot: latest.repositoryRoot, worktreePath: latest.worktreePath,
-      worktreeBase: path.dirname(auto.runtimeRoot), runtimeRoot: auto.runtimeRoot, runsRoot: path.join(auto.runtimeRoot, "runs"), statePath: path.join(auto.runtimeRoot, "active.json"), lockPath: path.join(auto.runtimeRoot, "pane.lock"),
-    }).paneStatus, artifacts: {}, priorAttention: latest.attention!.evidence, decision, decisionReceipt: receipt, partialStage: stage,
+    kind: "decision-attempt", category: latest.attention!.category, reason: bounded(latest.attention!.reason), paneStatus: deps.inspectRun(context).paneStatus,
+    artifacts: {}, priorAttention: latest.attention!.evidence, decision, decisionReceipt: receipt, partialStage: stage,
   });
   mutateLatest(auto, deps, (current) => {
     if (current.phase !== "awaiting-human" || current.revision !== latest.revision) return undefined;
@@ -752,17 +751,17 @@ async function continueAutopilotUnlocked(context: PaneExecutionContext, decision
       stage = "task-readback";
     }
   } catch (error) {
-    if (stage !== "before-epic") persistPartialDecision(auto, deps, latest, normalized, receipt, stage);
+    if (stage !== "before-epic") persistPartialDecision(context, auto, deps, latest, normalized, receipt, stage);
     throw new Error(`Beads decision receipt failed at ${stage}:${errorText(error)}`);
   }
 
   await reconcileBeforeRole(context, latest, deps).catch((error) => {
-    persistPartialDecision(auto, deps, latest, normalized, receipt, "postflight-failed");
+    persistPartialDecision(context, auto, deps, latest, normalized, receipt, "postflight-failed");
     throw new Error(`continue postflight failed:${errorText(error)}`);
   });
   const current = deps.readAutopilot(auto);
   if (!current || current.phase !== "awaiting-human" || current.revision !== latest.revision) {
-    persistPartialDecision(auto, deps, latest, normalized, receipt, "latest-state-cas-failed");
+    persistPartialDecision(context, auto, deps, latest, normalized, receipt, "latest-state-cas-failed");
     throw new Error("continue state changed during decision; decision attempt receipt preserved");
   }
   const next = mutateLatest(auto, deps, (authoritative) => {

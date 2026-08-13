@@ -19,6 +19,7 @@ import { parseVerifyCommand, executeVerifyCommands, resolveVerifyPlan, createVer
 import { readPaneVerifyConfigSnapshot, withPaneConfigLease, writePaneVerifyCommand } from "../extensions/workflow/pane-config.ts";
 import { ensureEpicWorktree } from "../extensions/workflow/epic-worktrees.ts";
 import { resolveCurrentEpicPane, withPaneLifecycleLease } from "../extensions/workflow/pane-execution.ts";
+import { inspectPaneTaskRun } from "../extensions/workflow/pane-task-primitives.ts";
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -118,6 +119,28 @@ function executionResult(f: ReturnType<typeof fixture>, status = 0, stdout = Buf
 }
 function cleanup(f: ReturnType<typeof fixture>): void { fs.rmSync(f.root, { recursive: true, force: true }); fs.rmSync(f.pane.worktreeBase, { recursive: true, force: true }); }
 const events = { emit() {}, on() { return () => {}; } };
+
+test("production final verification defaults inspect canonical active.json with active.lock", async () => {
+  const f = fixture();
+  try {
+    const artifactDir = path.join(f.pane.runsRoot, "review-default-inspection");
+    fs.mkdirSync(artifactDir, { recursive: true });
+    fs.writeFileSync(f.pane.statePath, `${JSON.stringify({
+      schemaVersion: 1, revision: 1, ownerToken: randomUUID(), epicId: f.context.epicId,
+      runId: "review-default-inspection", taskId: "epic-final.1", kind: "review", agent: "pi-workflow.reviewer",
+      status: "completed", worktreePath: f.context.worktreePath, repositoryRoot: f.context.repositoryRoot,
+      baseCommit: f.baseline, artifactDir, startedAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:01.000Z",
+      controllerAttemptId: f.state.attempt!.runToAttentionId, childRunId: "child-default-inspection", commitSha: f.epicHead,
+    }, null, 2)}\n`);
+    const observed = inspectPaneTaskRun(f.pane);
+    assert.equal(observed.paneStatus, "completed", observed.error);
+    const productionDeps = { ...f.deps };
+    delete productionDeps.inspectRun;
+    delete productionDeps.verifyConfig;
+    const result = await runDeliveryFinalVerification(f.context, f.state, f.input, events, productionDeps);
+    assert.notEqual(result.kind, "awaiting-human", result.reason);
+  } finally { cleanup(f); }
+});
 
 async function exerciseProductionControllerFinalStage(retryFailures: 0 | 1 | 2 | 3): Promise<void> {
   const f = fixture(); const commands: string[] = []; const eventsSeen: string[] = [];
