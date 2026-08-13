@@ -46,7 +46,7 @@ export interface DeliveryFinalVerificationDeps {
   git(cwd: string, args: string[], options?: { maxBuffer?: number }): GitResult;
   execute(cwd: string, commands: readonly VerifyArgv[], reviewedHead: string, runtimeRoot?: string): Promise<VerifyExecutionResult>;
   loadDelegationApi(): Promise<DelegationPublicApi>;
-  delegate(events: EventBusLike, api: DelegationPublicApi, request: DelegationRequest, options: { timeoutMs: number }): Promise<DelegationReceipt>;
+  delegate(events: EventBusLike, api: DelegationPublicApi, request: DelegationRequest, options: { timeoutMs: number; sessionId?: string }): Promise<DelegationReceipt>;
   roleConfig(agent: string): RoleConfig;
   assertReviewerBoundary(repo: string): void;
   capabilityContext(): ExtensionCommandContext;
@@ -401,7 +401,7 @@ async function runFinalReviewer(args: {
       save("final-review-preflight", "preflight.json", preflight);
       if (!preflight.ok) throw new Error(preflight.error);
       deps.assertReviewerBoundary(context.repositoryRoot);
-      try { receipt = await deps.delegate(args.events, api, request, { timeoutMs: REVIEW_TIMEOUT_MS });
+      try { receipt = await deps.delegate(args.events, api, request, { timeoutMs: REVIEW_TIMEOUT_MS, sessionId: ceilingCtx.sessionManager?.getSessionId?.() });
         postDelegatePreflight = await deps.validatePreflight(request, ceilingCtx, { agentFile: path.join(bundledAgentsDir(), "final-reviewer.md"), cwd: context.worktreePath, model: role.model, effort: role.effort });
         save("final-review-public-recomputed-post-delegation", "public-recomputed-post-delegation.json", postDelegatePreflight);
         if (!postDelegatePreflight.ok || postDelegatePreflight.baseLaunchContractDigest !== preflight.baseLaunchContractDigest

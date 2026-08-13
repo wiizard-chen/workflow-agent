@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-const PIN = "4a6928a11ee45fb3c26edc945b5ef4dd4f2a9b35";
+const PIN = "3f5e27b513add6b3f6d70ca435d908531ed6dcdc";
 const SOURCE = `git:github.com/wiizard-chen/pi-subagents@${PIN}`;
 const root = fs.realpathSync(path.resolve(process.argv[2] || process.cwd()));
 const targetPackage = path.join(root, ".pi", "git", "github.com", "wiizard-chen", "pi-subagents");

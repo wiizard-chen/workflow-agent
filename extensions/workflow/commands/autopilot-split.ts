@@ -51,7 +51,7 @@ export interface AutopilotSplitDeps {
   writeAutopilot(context: AutopilotContext, state: AutopilotState): void;
   loadPaneApi(): Promise<ProjectPanesApi>;
   loadDelegationApi(): Promise<DelegationPublicApi>;
-  delegate(events: EventBusLike, api: DelegationPublicApi, request: DelegationRequest, options: { timeoutMs: number }): Promise<DelegationReceipt>;
+  delegate(events: EventBusLike, api: DelegationPublicApi, request: DelegationRequest, options: { timeoutMs: number; sessionId?: string }): Promise<DelegationReceipt>;
   roleConfig(agent: string): RoleConfig;
   registerCeiling(ctx: ExtensionCommandContext): void;
   clearCeiling(sessionId?: string): number;
@@ -366,7 +366,7 @@ export async function cmdPaneSplit(ctx: ExtensionCommandContext, events: EventBu
         // Repeat the mutable-overlay invariant immediately before emitting the
         // public delegation request; the earlier check protects preflight.
         deps.assertBoundary(pane!.repositoryRoot);
-        receipt = await deps.delegate(events, await deps.loadDelegationApi(), request, { timeoutMs: TIMEOUT_MS });
+        receipt = await deps.delegate(events, await deps.loadDelegationApi(), request, { timeoutMs: TIMEOUT_MS, sessionId: ctx.sessionManager?.getSessionId?.() });
         deps.assertBoundary(pane!.repositoryRoot);
       } finally {
         deps.clearCeiling(ctx.sessionManager?.getSessionId?.());

@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const REQUIRED_PROJECT_PANES_API_VERSION = 1;
-export const PINNED_PI_SUBAGENTS_COMMIT = "4a6928a11ee45fb3c26edc945b5ef4dd4f2a9b35";
+export const PINNED_PI_SUBAGENTS_COMMIT = "3f5e27b513add6b3f6d70ca435d908531ed6dcdc";
 export const PINNED_PI_SUBAGENTS_SOURCE = `git:github.com/wiizard-chen/pi-subagents@${PINNED_PI_SUBAGENTS_COMMIT}`;
 
 export type PaneApiResult<T> = { ok: true; data: T } | { ok: false; error: { code: string; message: string; details?: unknown } };
@@ -291,12 +291,35 @@ function asProjectPanesApi(value: unknown, source = PINNED_PI_SUBAGENTS_SOURCE):
   for (const name of ["openProjectPane", "getProjectPaneStatus", "closeProjectPane", "readProjectPaneBinding"] as const) if (typeof api[name] !== "function") throw new Error(`pi-subagents project-panes API missing ${name}() (${source})`);
   return value as ProjectPanesApi;
 }
-export interface DelegationPublicApi { SUBAGENT_DELEGATION_REQUEST_EVENT: string; SUBAGENT_DELEGATION_STARTED_EVENT: string; SUBAGENT_DELEGATION_UPDATE_EVENT: string; SUBAGENT_DELEGATION_RESPONSE_EVENT: string; SUBAGENT_DELEGATION_CANCEL_EVENT: string }
+export interface DelegationPublicApi {
+  SUBAGENT_DELEGATION_REQUEST_EVENT: string; SUBAGENT_DELEGATION_STARTED_EVENT: string; SUBAGENT_DELEGATION_UPDATE_EVENT: string;
+  SUBAGENT_DELEGATION_RESPONSE_EVENT: string; SUBAGENT_DELEGATION_CANCEL_EVENT: string;
+  resolveSubagentLaunchContract?: (input: Record<string, unknown>) => Promise<any>;
+  resolveCurrentSubagentCapabilityCeiling?: (sessionId?: string) => any;
+  bindResolvedSubagentDelegationLaunchProof?: (request: unknown, contract: unknown, input: Record<string, unknown>) => unknown;
+}
 function asDelegationApi(value: unknown, source = PINNED_PI_SUBAGENTS_SOURCE): DelegationPublicApi {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`pi-subagents delegation module is not an object (${source})`);
   const api = value as Record<string, unknown>; const expected = { SUBAGENT_DELEGATION_REQUEST_EVENT: "prompt-template:subagent:request", SUBAGENT_DELEGATION_STARTED_EVENT: "prompt-template:subagent:started", SUBAGENT_DELEGATION_UPDATE_EVENT: "prompt-template:subagent:update", SUBAGENT_DELEGATION_RESPONSE_EVENT: "prompt-template:subagent:response", SUBAGENT_DELEGATION_CANCEL_EVENT: "prompt-template:subagent:cancel" } as const;
   for (const [name, event] of Object.entries(expected)) if (api[name] !== event) throw new Error(`pi-subagents delegation API mismatch:${name}=${String(api[name])} (${source})`);
   return value as DelegationPublicApi;
 }
-export async function loadDelegationApi(options: { sourceProjectRoot?: string; agentHome?: string; explicitRoot?: string; importer?: ProjectPaneModuleImporter; resolveHead?: PinnedHeadResolver } = {}): Promise<DelegationPublicApi> { return asDelegationApi(await loadPinnedPiSubagentsPublicApi("delegation", options)); }
+export async function loadDelegationApi(options: { sourceProjectRoot?: string; agentHome?: string; explicitRoot?: string; importer?: ProjectPaneModuleImporter; resolveHead?: PinnedHeadResolver } = {}): Promise<DelegationPublicApi> {
+  const [delegation, preflight, capability] = await Promise.all([
+    loadPinnedPiSubagentsPublicApi("delegation", options),
+    loadPinnedPiSubagentsPublicApi("preflight", options),
+    loadPinnedPiSubagentsPublicApi("capability-ceiling", options),
+  ]);
+  const delegationApi = asDelegationApi(delegation) as DelegationPublicApi;
+  const preflightApi = preflight as Record<string, unknown>;
+  const capabilityApi = capability as Record<string, unknown>;
+  if (typeof preflightApi.resolveSubagentLaunchContract !== "function" || typeof preflightApi.bindResolvedSubagentDelegationLaunchProof !== "function"
+    || typeof capabilityApi.resolveCurrentSubagentCapabilityCeiling !== "function") throw new Error(`pi-subagents delegation launch-proof APIs missing (${PINNED_PI_SUBAGENTS_SOURCE})`);
+  return {
+    ...delegationApi,
+    resolveSubagentLaunchContract: preflightApi.resolveSubagentLaunchContract as DelegationPublicApi["resolveSubagentLaunchContract"],
+    bindResolvedSubagentDelegationLaunchProof: preflightApi.bindResolvedSubagentDelegationLaunchProof as DelegationPublicApi["bindResolvedSubagentDelegationLaunchProof"],
+    resolveCurrentSubagentCapabilityCeiling: capabilityApi.resolveCurrentSubagentCapabilityCeiling as DelegationPublicApi["resolveCurrentSubagentCapabilityCeiling"],
+  };
+}
 export async function loadProjectPanesApi(options: { sourceProjectRoot?: string; agentHome?: string; explicitRoot?: string; importer?: ProjectPaneModuleImporter; resolveHead?: PinnedHeadResolver } = {}): Promise<ProjectPanesApi> { return asProjectPanesApi(await loadPinnedPiSubagentsPublicApi("project-panes", options)); }

@@ -43,7 +43,7 @@ export interface PaneTaskDeps {
   close(repo: string, id: string, reason?: string): void;
   loadDelegationApi(): Promise<DelegationPublicApi>;
   loadPaneApi(): Promise<ProjectPanesApi>;
-  delegate(events: EventBusLike, api: DelegationPublicApi, request: DelegationRequest, options: { timeoutMs: number; signal?: AbortSignal }): Promise<DelegationReceipt>;
+  delegate(events: EventBusLike, api: DelegationPublicApi, request: DelegationRequest, options: { timeoutMs: number; signal?: AbortSignal; sessionId?: string }): Promise<DelegationReceipt>;
   roleConfig(agent: string): RoleConfig;
   verifyCommand(context: PaneExecutionContext): string;
   run(command: string, args: string[]): CommandResult;
@@ -132,7 +132,7 @@ const defaultBaseDeps = {
   update: (repo: string, id: string, opts: bd.UpdateOpts) => bd.update(repo, id, opts),
   comment: (repo: string, id: string, text: string) => bd.comment(repo, id, text), close: (repo: string, id: string, reason?: string) => bd.close(repo, id, reason),
   loadDelegationApi: () => loadDelegationApi(), loadPaneApi: () => loadProjectPanesApi(),
-  delegate: (events: EventBusLike, api: DelegationPublicApi, request: DelegationRequest, options: { timeoutMs: number; signal?: AbortSignal }) =>
+  delegate: (events: EventBusLike, api: DelegationPublicApi, request: DelegationRequest, options: { timeoutMs: number; signal?: AbortSignal; sessionId?: string }) =>
     delegateForeground(events as any, api, request, options),
   roleConfig: (agent: string) => workflowAgentConfig(agent) as RoleConfig,
   verifyCommand: (context: PaneExecutionContext) => readPaneVerifyCommand(context) ?? CONFIG.build.verifyCommand,

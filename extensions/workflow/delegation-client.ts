@@ -104,9 +104,10 @@ export async function delegateForeground(
   events: EventBus,
   api: DelegationPublicApi,
   request: DelegationRequest,
-  options: { timeoutMs?: number; signal?: AbortSignal } = {},
+  options: { timeoutMs?: number; signal?: AbortSignal; sessionId?: string } = {},
 ): Promise<DelegationReceipt> {
-  const timeoutMs = options.timeoutMs ?? request.timeoutMs ?? 30 * 60_000;
+  const canonicalRequest = structuredClone(request);
+  const timeoutMs = options.timeoutMs ?? canonicalRequest.timeoutMs ?? 30 * 60_000;
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new DelegationClientError("INVALID_TIMEOUT", `Invalid delegation timeout:${timeoutMs}`);
   const updates: DelegationUpdate[] = [];
   let started: DelegationStarted | undefined;
@@ -137,11 +138,11 @@ export async function delegateForeground(
     const clientFailure = (code: string, message: string, relevantPayload?: unknown): void =>
       fail(new DelegationClientError(code, message, evidence(relevantPayload)));
     const cancel = (): void => api && events.emit(api.SUBAGENT_DELEGATION_CANCEL_EVENT, {
-      requestId: request.requestId, ownerRunId: request.ownerRunId, nodeId: request.nodeId,
+      requestId: canonicalRequest.requestId, ownerRunId: canonicalRequest.ownerRunId, nodeId: canonicalRequest.nodeId,
     });
     const onAbort = (): void => {
       cancel();
-      clientFailure("DELEGATION_ABORTED", `Delegation ${request.requestId} was aborted`);
+      clientFailure("DELEGATION_ABORTED", `Delegation ${canonicalRequest.requestId} was aborted`);
     };
     const subscribe = (channel: string, handler: (data: unknown) => void): void => {
       unsubscribers.push(events.on(channel, handler));
@@ -149,13 +150,13 @@ export async function delegateForeground(
 
     subscribe(api.SUBAGENT_DELEGATION_STARTED_EVENT, (data) => {
       const actual = identity(data);
-      if (actual.requestId !== request.requestId) return;
-      if (!exactIdentity(data, request)) {
+      if (actual.requestId !== canonicalRequest.requestId) return;
+      if (!exactIdentity(data, canonicalRequest)) {
         clientFailure("CORRELATION_MISMATCH", "Delegation started identity mismatch", data);
         return;
       }
       if (started) {
-        clientFailure("DUPLICATE_STARTED", `Delegation ${request.requestId} emitted started twice`, data);
+        clientFailure("DUPLICATE_STARTED", `Delegation ${canonicalRequest.requestId} emitted started twice`, data);
         return;
       }
       started = data as DelegationStarted;
@@ -163,13 +164,13 @@ export async function delegateForeground(
 
     subscribe(api.SUBAGENT_DELEGATION_UPDATE_EVENT, (data) => {
       const actual = identity(data);
-      if (actual.requestId !== request.requestId) return;
-      if (!exactIdentity(data, request)) {
+      if (actual.requestId !== canonicalRequest.requestId) return;
+      if (!exactIdentity(data, canonicalRequest)) {
         clientFailure("CORRELATION_MISMATCH", "Delegation update identity mismatch", data);
         return;
       }
       if (!started) {
-        clientFailure("UPDATE_BEFORE_STARTED", `Delegation ${request.requestId} updated before started`, data);
+        clientFailure("UPDATE_BEFORE_STARTED", `Delegation ${canonicalRequest.requestId} updated before started`, data);
         return;
       }
       updates.push(data as DelegationUpdate);
@@ -178,13 +179,13 @@ export async function delegateForeground(
     subscribe(api.SUBAGENT_DELEGATION_RESPONSE_EVENT, (data) => {
       const item = record(data);
       const actual = identity(data);
-      if (actual.requestId !== request.requestId) return;
-      if (!exactIdentity(data, request)) {
+      if (actual.requestId !== canonicalRequest.requestId) return;
+      if (!exactIdentity(data, canonicalRequest)) {
         clientFailure("CORRELATION_MISMATCH", "Delegation response identity mismatch", data);
         return;
       }
       if (item?.status !== "invalid_request" && !started) {
-        clientFailure("RESPONSE_BEFORE_STARTED", `Delegation ${request.requestId} responded before started`, data);
+        clientFailure("RESPONSE_BEFORE_STARTED", `Delegation ${canonicalRequest.requestId} responded before started`, data);
         return;
       }
       cleanup();
@@ -193,22 +194,46 @@ export async function delegateForeground(
 
     options.signal?.addEventListener("abort", onAbort, { once: true });
     if (options.signal?.aborted) {
-      clientFailure("DELEGATION_ABORTED", `Delegation ${request.requestId} was aborted before request emission`);
+      clientFailure("DELEGATION_ABORTED", `Delegation ${canonicalRequest.requestId} was aborted before request emission`);
       return;
     }
     timeout = setTimeout(() => {
       cancel();
-      clientFailure("DELEGATION_TIMEOUT", `Delegation ${request.requestId} exceeded ${timeoutMs}ms`);
+      clientFailure("DELEGATION_TIMEOUT", `Delegation ${canonicalRequest.requestId} exceeded ${timeoutMs}ms`);
     }, timeoutMs);
-    try {
-      if (options.signal?.aborted) {
-        clientFailure("DELEGATION_ABORTED", `Delegation ${request.requestId} was aborted before request emission`);
-        return;
+    void (async () => {
+      try {
+        if (options.signal?.aborted) {
+          clientFailure("DELEGATION_ABORTED", `Delegation ${canonicalRequest.requestId} was aborted before request emission`);
+          return;
+        }
+        const emittedRequest = structuredClone(canonicalRequest);
+        const resolver = api.resolveSubagentLaunchContract;
+        const bindLaunchProof = api.bindResolvedSubagentDelegationLaunchProof;
+        if (typeof resolver !== "function" || typeof bindLaunchProof !== "function") {
+          throw new Error("Delegation API is missing request-bound launch proof support");
+        }
+        const capabilityCeiling = typeof api.resolveCurrentSubagentCapabilityCeiling === "function"
+          ? api.resolveCurrentSubagentCapabilityCeiling(options.sessionId)
+          : undefined;
+        const preflightInput = {
+          agent: emittedRequest.agent, cwd: emittedRequest.cwd, task: emittedRequest.task, context: emittedRequest.context,
+          model: emittedRequest.model, thinking: emittedRequest.thinking,
+          ...(emittedRequest.skill !== undefined ? { skill: structuredClone(emittedRequest.skill) } : {}), output: false,
+          ...(emittedRequest.result.kind === "structured" ? { outputSchema: structuredClone(emittedRequest.result.schema) } : {}),
+          ...(emittedRequest.turnBudget !== undefined ? { turnBudget: structuredClone(emittedRequest.turnBudget) } : {}),
+          artifacts: emittedRequest.artifacts, mission: emittedRequest.mission,
+          runId: emittedRequest.requestId, capabilityCeiling,
+        };
+        const preflight = await resolver(preflightInput);
+        if (settled || options.signal?.aborted) return;
+        if (!preflight?.ok) throw new Error(`Delegation request-bound launch preflight failed:${preflight?.message ?? "unknown"}`);
+        bindLaunchProof(emittedRequest, preflight.contract, preflightInput);
+        requestEmitted = true;
+        events.emit(api.SUBAGENT_DELEGATION_REQUEST_EVENT, emittedRequest);
+      } catch (error) {
+        clientFailure("REQUEST_EMIT_FAILED", `Cannot emit delegation request:${(error as Error).message}`, error instanceof Error ? { name: error.name, message: error.message } : String(error));
       }
-      requestEmitted = true;
-      events.emit(api.SUBAGENT_DELEGATION_REQUEST_EVENT, request);
-    } catch (error) {
-      clientFailure("REQUEST_EMIT_FAILED", `Cannot emit delegation request:${(error as Error).message}`, error instanceof Error ? { name: error.name, message: error.message } : String(error));
-    }
+    })();
   });
 }
