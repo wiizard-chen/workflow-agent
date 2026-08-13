@@ -53,7 +53,11 @@ test("E41 smoke binds every pane Pi launch to an isolated source-provenance home
   assert.equal(source.includes("sourceCheckout"), true);
   assert.equal(source.includes("materializeExactPiSubagentsSnapshot"), true);
   assert.match(source, /git.*archive/);
+  assert.match(source, /git.*ls-tree/);
+  assert.match(source, /git.*cat-file|gitBlob/);
   assert.match(source, /git.*hash-object/);
+  assert.doesNotMatch(source, /\["-C", sourceCheckout, "hash-object", "--", relative\]/);
+  assert.doesNotMatch(source, /hash-object[\s\S]{0,160}sourceCheckout[\s\S]{0,160}relative/);
   assert.match(source, /installExactPinnedDependencies/);
   assert.match(source, /npm_config_offline/);
   assert.match(source, /npm_config_ignore_scripts/);

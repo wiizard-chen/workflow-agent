@@ -75,8 +75,18 @@ function materializeExactPiSubagentsSnapshot(root, sourceCheckout) {
   const archive = path.join(root, "pi-subagents-pinned.tar");
   fs.mkdirSync(path.dirname(piSubagentsRoot), { recursive: true, mode: 0o700 });
   assert.equal(run("git", ["-C", sourceCheckout, "rev-parse", "HEAD"], root).stdout.trim(), PINNED_PI_SUBAGENTS_COMMIT);
-  const entries = run("git", ["-C", sourceCheckout, "ls-tree", "-r", "--name-only", PINNED_PI_SUBAGENTS_COMMIT], root).stdout.trim().split("\n").filter(Boolean);
-  assert.equal(entries.some((entry) => entry === "node_modules" || entry.startsWith("node_modules/")), false, "pinned Git tree must not contain node_modules");
+  const tree = run("git", ["-C", sourceCheckout, "ls-tree", "-r", "-z", "--full-tree", PINNED_PI_SUBAGENTS_COMMIT], root).stdout;
+  const entries = tree.split("\0").filter(Boolean).map((record) => {
+    const match = /^(100644|100755) blob ([0-9a-f]{40})\t([\s\S]+)$/.exec(record);
+    assert.ok(match, `pinned Git tree entry must be an exact regular blob: ${record}`);
+    const relative = match[3];
+    assert.equal(path.posix.normalize(relative), relative, `pinned Git path must be normalized: ${relative}`);
+    assert.equal(path.isAbsolute(relative), false, `pinned Git path must be relative: ${relative}`);
+    assert.equal(relative.startsWith("../"), false, `pinned Git path must stay in the tree: ${relative}`);
+    return { relative, mode: match[1], gitBlob: match[2] };
+  });
+  assert.equal(new Set(entries.map(({ relative }) => relative)).size, entries.length, "pinned Git tree must not contain duplicate paths");
+  assert.equal(entries.some(({ relative }) => relative === "node_modules" || relative.startsWith("node_modules/")), false, "pinned Git tree must not contain node_modules");
   run("git", ["-C", sourceCheckout, "archive", "--format=tar", `--output=${archive}`, PINNED_PI_SUBAGENTS_COMMIT], root);
   fs.mkdirSync(piSubagentsRoot, { recursive: true, mode: 0o700 });
   run("tar", ["-xf", archive, "-C", piSubagentsRoot], root);
@@ -84,15 +94,15 @@ function materializeExactPiSubagentsSnapshot(root, sourceCheckout) {
   const committedLockSha256 = createHash("sha256").update(committedLock).digest("hex");
   assert.equal(sha256File(path.join(piSubagentsRoot, "package-lock.json")), committedLockSha256);
   const trackedHashes = [];
-  for (const relative of entries) {
+  for (const { relative, mode, gitBlob: expectedOid } of entries) {
     const file = path.join(piSubagentsRoot, ...relative.split("/"));
     const stat = fs.lstatSync(file);
     assert.equal(stat.isFile(), true, `snapshot entry must be a file: ${relative}`);
     assert.equal(stat.isSymbolicLink(), false, `snapshot entry must not be a symlink: ${relative}`);
-    const expectedOid = run("git", ["-C", sourceCheckout, "hash-object", "--", relative], piSubagentsRoot).stdout.trim();
+    assert.equal(stat.mode & 0o777, mode === "100755" ? 0o755 : 0o644, `snapshot mode drift: ${relative}`);
     const actualOid = run("git", ["hash-object", "--", file], root).stdout.trim();
     assert.equal(expectedOid, actualOid, `snapshot hash drift: ${relative}`);
-    trackedHashes.push({ path: relative, gitBlob: expectedOid });
+    trackedHashes.push({ path: relative, gitBlob: expectedOid, mode });
   }
   installExactPinnedDependencies(piSubagentsRoot, committedLockSha256);
   return { piSubagentsRoot, committedLockSha256, trackedEntries: entries, trackedHashes };
