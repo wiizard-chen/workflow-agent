@@ -59,7 +59,7 @@ done
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 ZSHRC="${ZSHRC:-$HOME/.zshrc}"
-PI_SUBAGENTS_PIN="fa67ee96ffa480126559fc7ffce3dffdf76bc707"
+PI_SUBAGENTS_PIN="393d57022f6a6f3587acd2c609ceb360ea039712"
 PI_SUBAGENTS_SOURCE="git:github.com/wiizard-chen/pi-subagents@${PI_SUBAGENTS_PIN}"
 PI_AGENT_HOME="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 PI_SUBAGENTS_ROOT="$PI_AGENT_HOME/git/github.com/wiizard-chen/pi-subagents"

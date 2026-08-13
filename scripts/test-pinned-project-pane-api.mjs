@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const PIN = "fa67ee96ffa480126559fc7ffce3dffdf76bc707";
+const PIN = "393d57022f6a6f3587acd2c609ceb360ea039712";
 const sourceRoot = realpathSync(resolve(process.argv[2] || process.cwd()));
 const agentHome = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 const roots = [...new Set([
