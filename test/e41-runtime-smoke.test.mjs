@@ -55,6 +55,32 @@ test("E41 smoke proves planning, prepared, completion, graph, evidence, and open
   }
 });
 
+test("E41 Trust detection proves the exact prompt across terminal wrapping", () => {
+  assert.match(source, /function normalizeTerminalText\(value\)/);
+  assert.match(source, /function hasTrustProjectFolderPrompt\(value\)/);
+  assert.match(source, /hasTrustProjectFolderPrompt/);
+  const wrapped = "\u001b[31mTrust project\n folder?\u001b[0m";
+  const normalize = (value) => value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+  const hasPrompt = (value) => /Trust project folder\?/.test(normalize(value));
+  assert.equal(hasPrompt(wrapped), true);
+  assert.equal(/Trust project folder\\?/.test("Trust another folder?"), false, "detection must prove the exact Trust UI");
+});
+
+test("E41 cleanup always verifies public pane removal and only falls back to direct Herdr close", () => {
+  const cleanupStart = source.indexOf("async function closePaneAndVerify");
+  const finallyStart = source.indexOf("finally {");
+  assert.ok(cleanupStart >= 0 && finallyStart > cleanupStart);
+  const cleanupSource = source.slice(cleanupStart, finallyStart);
+  assert.match(cleanupSource, /api\.closeProjectPane\(\{ cwd: root, requireIdle: false \}\)/);
+  assert.match(cleanupSource, /herdrPresent/);
+  assert.match(cleanupSource, /pane close/);
+  assert.ok(cleanupSource.indexOf("closeProjectPane") < cleanupSource.indexOf('run("herdr", ["pane", "close"'), "public cleanup must precede direct Herdr fallback");
+  assert.match(cleanupSource, /return herdrAbsent && after\?\.ok && after\.data\?\.state === "absent" && !binding/);
+  assert.match(source, /if \(!cleanup\.pane && paneId\) cleanup\.pane = await closePaneAndVerify/);
+  const finallySource = source.slice(finallyStart);
+  assert.doesNotMatch(finallySource, /run\("herdr", \["pane", "close", paneId\].*\);\s*cleanup\.pane = true/s, "finally must not claim direct close success without verification");
+});
+
 test("E41 package and docs expose the explicit direct test gate", () => {
   const packageJson = JSON.parse(fs.readFileSync("package.json", "utf8"));
   assert.equal(packageJson.scripts["test:e41-static"], "node --test test/e41-runtime-smoke.test.mjs");

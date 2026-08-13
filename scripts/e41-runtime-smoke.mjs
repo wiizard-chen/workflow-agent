@@ -28,20 +28,44 @@ function sha256File(file) { return createHash("sha256").update(fs.readFileSync(f
 function paneText(paneId, repo, lines = "500") { return run("herdr", ["pane", "read", paneId, "--source", "recent-unwrapped", "--lines", lines, "--format", "text"], repo).stdout; }
 function sendPaneWorkflowCommand(paneId, command, repo) { run("herdr", ["pane", "send-text", paneId, command], repo); run("herdr", ["pane", "send-keys", paneId, "enter"], repo); }
 function acceptTrust(paneId, repo) { run("herdr", ["pane", "send-keys", paneId, "enter"], repo); }
+function normalizeTerminalText(value) { return value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim(); }
+function hasTrustProjectFolderPrompt(value) { return /Trust project folder\?/.test(normalizeTerminalText(value)); }
 async function waitFor(paneId, repo, pattern, label, timeoutMs = 60_000) {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) { const text = paneText(paneId, repo); if (pattern.test(text)) return text; await new Promise((resolve) => setTimeout(resolve, 250)); }
+  while (Date.now() < deadline) {
+    const text = paneText(paneId, repo);
+    const matched = typeof pattern === "function" ? pattern(text) : pattern.test(text);
+    if (matched) return text;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
   throw new Error(`${label} timed out\n${paneText(paneId, repo, "1200")}`);
 }
 function cleanTree(repo) { return run("git", ["status", "--porcelain=v1", "--untracked-files=all", "--", ".", ":(exclude).pi-subagents", ":(exclude).pi-subagents/**"], repo).stdout.trim(); }
 function worktreeRecord(repo, worktree) { return run("git", ["worktree", "list", "--porcelain"], repo).stdout.split(/\n\n+/).map((block) => Object.fromEntries(block.split("\n").filter(Boolean).map((line) => { const i = line.indexOf(" "); return i > 0 ? [line.slice(0, i), line.slice(i + 1)] : [line, true]; }))).find((record) => path.resolve(record.worktree || "") === path.resolve(worktree)); }
 function exactFile(file) { const stat = fs.lstatSync(file); assert.equal(stat.isFile(), true); assert.equal(stat.isSymbolicLink(), false); assert.equal(fs.realpathSync(file), path.resolve(file)); return { path: file, sha256: sha256File(file), bytes: stat.size }; }
 async function closePaneAndVerify(root, paneId, repo) {
-  const api = await loadProjectPanesApi();
-  try { const current = await api.getProjectPaneStatus({ cwd: root }); if (current.ok && current.data.state !== "absent") await api.closeProjectPane({ cwd: root, requireIdle: false }); } catch { if (paneId) run("herdr", ["pane", "close", paneId], repo, true); }
-  const after = await api.getProjectPaneStatus({ cwd: root });
-  if (after.ok && after.data.state !== "absent" && paneId) run("herdr", ["pane", "close", paneId], repo, true);
-  return !(await api.getProjectPaneStatus({ cwd: root })).ok || (await api.getProjectPaneStatus({ cwd: root })).data.state === "absent";
+  if (!root || !fs.existsSync(repo)) return false;
+  let api;
+  try {
+    api = await loadProjectPanesApi();
+    const current = await api.getProjectPaneStatus({ cwd: root });
+    if (current?.ok && current.data?.state !== "absent") {
+      const closed = await api.closeProjectPane({ cwd: root, requireIdle: false });
+      if (!closed?.ok) throw new Error(`public pane close failed:${closed.error?.code ?? "unknown"}`);
+    }
+    const after = await api.getProjectPaneStatus({ cwd: root });
+    const binding = api.readProjectPaneBinding(root);
+    const herdrPresent = paneId ? run("herdr", ["pane", "get", paneId], repo, true).status === 0 : false;
+    if (after?.ok && after.data?.state === "absent" && !binding && !herdrPresent) return true;
+  } catch { /* direct Herdr close is only the fallback when public cleanup is unavailable or incomplete */ }
+  if (!paneId) return false;
+  run("herdr", ["pane", "close", paneId], repo, true);
+  const herdrAbsent = run("herdr", ["pane", "get", paneId], repo, true).status !== 0;
+  try {
+    const after = api ? await api.getProjectPaneStatus({ cwd: root }) : (await loadProjectPanesApi()).getProjectPaneStatus({ cwd: root });
+    const binding = api?.readProjectPaneBinding(root) ?? (await loadProjectPanesApi()).readProjectPaneBinding(root);
+    return herdrAbsent && after?.ok && after.data?.state === "absent" && !binding;
+  } catch { return false; }
 }
 function eventBus() { return { emit() {}, on() { return () => {}; } }; }
 
@@ -88,7 +112,7 @@ try {
   worktreePath = built[0].worktreePath; branch = built[0].branch; worktreeBase = path.dirname(path.dirname(worktreePath));
   const builtAuto = readAutopilotState(resolveAutopilotContext(repo, epicId)); assert.equal(builtAuto?.phase, "planning-awaiting-split");
   const api = await loadProjectPanesApi(); const binding = api.readProjectPaneBinding(worktreePath); assert.ok(binding); paneId = binding.paneId;
-  const trustPrompt = await waitFor(paneId, repo, /Trust project folder\?/, "Trust prompt", 30_000); assert.match(trustPrompt, /Trust project folder\?/); const trustBefore = (await api.getProjectPaneStatus({ cwd: worktreePath })).data;
+  const trustPrompt = await waitFor(paneId, repo, hasTrustProjectFolderPrompt, "Trust prompt", 30_000); assert.equal(hasTrustProjectFolderPrompt(trustPrompt), true); const trustBefore = (await api.getProjectPaneStatus({ cwd: worktreePath })).data;
   assert.equal(trustBefore.trust, "human-verification-required"); acceptTrust(paneId, repo); await new Promise((resolve) => setTimeout(resolve, 1500));
   sendPaneWorkflowCommand(paneId, "/wf verify node --test test/e41-runtime.test.js", repo); commandsSent.push("/wf verify node --test test/e41-runtime.test.js"); await waitFor(paneId, repo, /pane verify command saved:node --test test\/e41-runtime\.test\.js/, "strict verify save", 30_000);
   sendPaneWorkflowCommand(paneId, "/wf split", repo); commandsSent.push("/wf split"); await waitFor(paneId, repo, /prepared-awaiting-go|split\/prepare\/binding complete/, "production split", 1_800_000);
@@ -109,6 +133,7 @@ try {
   const closed = await cmdPaneClose({ cwd: repo, ui: { notify() {} } }, epicId); assert.equal(closed[0]?.ok, true, closed[0]?.error); cleanup.pane = true;
 } catch (error) { if (paneId && fs.existsSync(repo)) console.error(`--- E41 pane output ---\n${paneText(paneId, repo, "1400")}\n--- end E41 pane output ---`); throw error; }
 finally {
+  if (!cleanup.pane && paneId) cleanup.pane = await closePaneAndVerify(worktreePath, paneId, repo);
   if (worktreePath && fs.existsSync(repo)) { if (fs.existsSync(worktreePath) || worktreeRecord(repo, worktreePath)) run("git", ["worktree", "remove", "--force", worktreePath], repo, true); cleanup.worktree = !fs.existsSync(worktreePath) && !worktreeRecord(repo, worktreePath); } else cleanup.worktree = true;
   if (branch && fs.existsSync(repo)) { run("git", ["branch", "-D", branch], repo, true); cleanup.branch = run("git", ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], repo, true).status !== 0; } else cleanup.branch = true;
   if (runtimeRoot) { fs.rmSync(runtimeRoot, { recursive: true, force: true }); cleanup.runtime = !fs.existsSync(runtimeRoot); } else cleanup.runtime = true;
