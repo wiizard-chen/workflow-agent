@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -9,6 +10,11 @@ import {
 } from "./delivery.ts";
 import { resolveEpicWorktreeLayout, type EpicWorktreeOptions } from "./epic-worktrees.ts";
 import type { PaneRunStatus } from "./pane-execution.ts";
+import { canonicalEvidenceDigest, canonicalEvidenceJson, snapshotControllerMetadata } from "./delivery-authority.ts";
+import { assertDefaultGitIndexFlags, canonicalVerifyCommand, parseVerifyCommand, resolveVerifyPlan, storedVerifyPlanDigest, type VerifyPlan } from "./verify-command.ts";
+import { finalReviewerBaseProjectionDigest, validatePersistedFinalReviewerPublicPreflight, type FinalReviewerBaseProjection } from "./capabilities.ts";
+import { captureDeliveryRuntimeAuthority } from "./delivery-authority.ts";
+import { readStableNoFollow } from "./safe-artifacts.ts";
 
 export const AUTOPILOT_SCHEMA_VERSION = 1 as const;
 export const AUTOPILOT_STATE_FILE = "autopilot.json";
@@ -85,6 +91,76 @@ export interface DeliveryVerifyReceiptV1 {
   reviewedHead: string;
 }
 
+export interface DeliveryVerifyReceiptV2 {
+  schemaVersion: 2;
+  kind: "delivery-verify";
+  runId: string;
+  ok: true;
+  epicId: string;
+  stateRevision: number;
+  initialTransientRetryCount: number;
+  ownerToken: string;
+  controllerAttemptId: string;
+  deliveryManifestPath: string;
+  deliveryManifestSha256: string;
+  deliveryBindingPath: string;
+  deliveryBindingSha256: string;
+  prdPath: string;
+  prdSha256: string;
+  splitPath: string;
+  splitSha256: string;
+  command: string;
+  commandArgv: string[][];
+  baselineHead: string;
+  mainPreHead: string;
+  mainPostHead: string;
+  branchRef: string;
+  branchPreHead: string;
+  branchPostHead: string;
+  preHead: string;
+  postHead: string;
+  reviewedHead: string;
+  taskCounts: { closed: number; total: number };
+  metadataSnapshot: Array<{ path: string; sha256: string; bytes: number }>;
+  metadataSnapshotDigest: string;
+  paneFingerprint: Record<string, unknown>;
+  activeRunFingerprint: Record<string, unknown>;
+  runtimeFingerprintDigest: string;
+  configPath: string;
+  configSha256: string;
+  configBytes: number;
+  configDev: number;
+  configIno: number;
+  configSize: number;
+  configRevision: number;
+  verifyCommandDigest: string;
+  verifyPlanDigest: string;
+  verifyPlan: VerifyPlan;
+  executionEnvironment: Record<string, unknown>;
+  executionTermination: {
+    pid: number | null;
+    pgid: number | null;
+    descendantPids: number[];
+    descendantPgids: number[];
+    signals: Array<{ signal: "SIGTERM" | "SIGKILL"; targetPgid: number | null; attempted: boolean; delivered: boolean; error?: string }>;
+    groupGone: boolean;
+    timedOut: boolean;
+  };
+  executionCleanupErrors: string[];
+  diffPath: string;
+  diffSha256: string;
+  diffBytes: number;
+  exitCode: number;
+  stdout: string;
+  stdoutBytes: number;
+  stdoutTruncated: boolean;
+  stderr: string;
+  stderrBytes: number;
+  stderrTruncated: boolean;
+  startedAt: string;
+  completedAt: string;
+}
+
 export interface FinalReviewReceiptV1 {
   schemaVersion: 1;
   kind: "final-review";
@@ -93,6 +169,44 @@ export interface FinalReviewReceiptV1 {
   verdict: "pass";
   epicId: string;
   reviewedHead: string;
+}
+
+export interface FinalReviewReceiptV2 {
+  schemaVersion: 2;
+  kind: "final-review";
+  runId: string;
+  verifyRunId: string;
+  verdict: "pass";
+  epicId: string;
+  reviewedHead: string;
+  requestId: string;
+  childRunId: string;
+  agent: "pi-workflow.final-reviewer";
+  model: string;
+  effort: string;
+  usage: Record<string, number>;
+  baseLaunchContractDigest: string;
+  actualLaunchContractDigest: string;
+  basePreflightProjectionDigest: string;
+  launchContractPath: string;
+  launchContractSha256: string;
+  runtimeBoundary: string;
+  requestSha256: string;
+  requestProjectionDigest: string;
+  requestSchemaDigest: string;
+  responsePath: string;
+  responseSha256: string;
+  ownerRunId: string;
+  nodeId: string;
+  stateRevision: number;
+  transientRetryCount: number;
+  verifySha256: string;
+  prdSha256: string;
+  diffSha256: string;
+  acceptanceChecks: unknown[];
+  issues: unknown[];
+  summary: string;
+  createdAt: string;
 }
 
 export interface AutopilotState {
@@ -306,7 +420,24 @@ function validateEvidence(value: unknown, label: string): AutopilotEvidenceRef {
   return { kind: value.kind, ...(value.path === undefined ? {} : { path: value.path }), ...(value.sha256 === undefined ? {} : { sha256: value.sha256 }), ...(value.runId === undefined ? {} : { runId: value.runId }) };
 }
 
-function validateFinalEvidence(value: unknown, context: AutopilotContext): AutopilotFinalEvidence {
+function extractAcceptanceCriteriaForState(prd: string): string[] {
+  const criteria: string[] = []; let active = false;
+  for (const line of prd.split(/\r?\n/)) {
+    const heading = line.match(/^\s{0,3}(#{1,6})\s+(.+?)\s*$/); if (heading) { active = /acceptance|验收/i.test(heading[2]); continue; }
+    if (!active) continue;
+    const item = line.match(/^\s*(?:[-*+]\s+(?:\[[ xX]\]\s*)?|\d+[.)]\s+)(.+?)\s*$/); if (item?.[1]) criteria.push(item[1]);
+  }
+  if (criteria.length === 0 || new Set(criteria).size !== criteria.length || criteria.length > 256) throw new AutopilotStateError("INVALID_STATE", "PRD acceptance criteria invalid");
+  return criteria;
+}
+function strictReviewIssue(value: unknown): boolean {
+  if (!isRecord(value) || Object.keys(value).some((key) => !["severity", "title", "description", "file", "line", "suggestedFix"].includes(key))) return false;
+  return ["blocker", "major", "minor"].includes(String(value.severity)) && nonempty(value.title, 512) && nonempty(value.description, 8192)
+    && (value.file === undefined || nonempty(value.file, 4096)) && (value.line === undefined || Number.isInteger(value.line) && Number(value.line) >= 1)
+    && (value.suggestedFix === undefined || nonempty(value.suggestedFix, 8192));
+}
+
+function validateFinalEvidence(value: unknown, context: AutopilotContext, expectedState?: AutopilotState): AutopilotFinalEvidence {
   if (!isRecord(value) || Object.keys(value).some((key) => !["verify", "review"].includes(key))) {
     throw new AutopilotStateError("INVALID_STATE", "finalEvidence shape 无效");
   }
@@ -327,18 +458,245 @@ function validateFinalEvidence(value: unknown, context: AutopilotContext): Autop
     throw new AutopilotStateError("INVALID_STATE", "verify/review evidence 必须使用 distinct kind/path/runId");
   }
   const verifyReceipt = receipts.get("verify")!;
-  const verifyKeys = ["schemaVersion", "kind", "runId", "ok", "epicId", "preHead", "postHead", "reviewedHead"] as const;
-  if (!exactKeys(verifyReceipt, verifyKeys) || verifyReceipt.schemaVersion !== 1 || verifyReceipt.kind !== "delivery-verify"
-    || verifyReceipt.runId !== verify.runId || verifyReceipt.ok !== true || verifyReceipt.epicId !== context.epicId
-    || !isSha(verifyReceipt.reviewedHead, 40) || verifyReceipt.preHead !== verifyReceipt.reviewedHead || verifyReceipt.postHead !== verifyReceipt.reviewedHead) {
-    throw new AutopilotStateError("INVALID_STATE", "delivery-verify receipt v1 identity/verdict/HEAD 无效");
+  let reviewedHead: string;
+  if (verifyReceipt.schemaVersion === 1) {
+    const verifyKeys = ["schemaVersion", "kind", "runId", "ok", "epicId", "preHead", "postHead", "reviewedHead"] as const;
+    if (!exactKeys(verifyReceipt, verifyKeys) || verifyReceipt.kind !== "delivery-verify"
+      || verifyReceipt.runId !== verify.runId || verifyReceipt.ok !== true || verifyReceipt.epicId !== context.epicId
+      || !isSha(verifyReceipt.reviewedHead, 40) || verifyReceipt.preHead !== verifyReceipt.reviewedHead || verifyReceipt.postHead !== verifyReceipt.reviewedHead) {
+      throw new AutopilotStateError("INVALID_STATE", "delivery-verify receipt v1 identity/verdict/HEAD 无效");
+    }
+    reviewedHead = verifyReceipt.reviewedHead;
+  } else {
+    const verifyKeys = ["schemaVersion", "kind", "runId", "ok", "epicId", "stateRevision", "initialTransientRetryCount", "ownerToken", "controllerAttemptId",
+      "deliveryManifestPath", "deliveryManifestSha256", "deliveryBindingPath", "deliveryBindingSha256", "prdPath", "prdSha256", "splitPath", "splitSha256",
+      "command", "commandArgv", "baselineHead", "mainPreHead", "mainPostHead", "branchRef", "branchPreHead", "branchPostHead", "preHead", "postHead", "reviewedHead", "taskCounts",
+      "metadataSnapshot", "metadataSnapshotDigest", "paneFingerprint", "activeRunFingerprint", "runtimeFingerprintDigest",
+      "configPath", "configSha256", "configBytes", "configDev", "configIno", "configSize", "configRevision", "verifyCommandDigest", "verifyPlanDigest", "verifyPlan", "executionEnvironment", "executionTermination", "executionCleanupErrors",
+      "diffPath", "diffSha256", "diffBytes", "exitCode", "stdout", "stdoutBytes", "stdoutTruncated", "stderr", "stderrBytes", "stderrTruncated", "startedAt", "completedAt"] as const;
+    const counts = isRecord(verifyReceipt.taskCounts) ? verifyReceipt.taskCounts : undefined;
+    const termination = isRecord(verifyReceipt.executionTermination) ? verifyReceipt.executionTermination : undefined;
+    const signals = termination && Array.isArray(termination.signals) ? termination.signals : undefined;
+    if (!exactKeys(verifyReceipt, verifyKeys) || verifyReceipt.schemaVersion !== 2 || verifyReceipt.kind !== "delivery-verify"
+      || verifyReceipt.runId !== verify.runId || verifyReceipt.ok !== true || verifyReceipt.epicId !== context.epicId
+      || !Number.isInteger(verifyReceipt.stateRevision) || Number(verifyReceipt.stateRevision) < 1
+      || !Number.isInteger(verifyReceipt.initialTransientRetryCount) || Number(verifyReceipt.initialTransientRetryCount) < 0 || Number(verifyReceipt.initialTransientRetryCount) > 2
+      || !nonempty(verifyReceipt.ownerToken, 256) || !nonempty(verifyReceipt.controllerAttemptId, 256)
+      || !isSha(verifyReceipt.deliveryManifestSha256, 64) || !isSha(verifyReceipt.deliveryBindingSha256, 64) || !isSha(verifyReceipt.prdSha256, 64) || !isSha(verifyReceipt.splitSha256, 64)
+      || !nonempty(verifyReceipt.command, 1000) || !Array.isArray(verifyReceipt.commandArgv) || verifyReceipt.commandArgv.length < 1
+      || verifyReceipt.commandArgv.some((argv) => !Array.isArray(argv) || argv.length < 1 || argv.some((arg) => !nonempty(arg, 4096)))
+      || !isSha(verifyReceipt.baselineHead, 40) || !isSha(verifyReceipt.reviewedHead, 40)
+      || verifyReceipt.branchRef !== `refs/heads/${context.branch}` || verifyReceipt.branchPreHead !== verifyReceipt.reviewedHead || verifyReceipt.branchPostHead !== verifyReceipt.reviewedHead
+      || verifyReceipt.preHead !== verifyReceipt.reviewedHead || verifyReceipt.postHead !== verifyReceipt.reviewedHead || verifyReceipt.mainPreHead !== verifyReceipt.mainPostHead
+      || !counts || !exactKeys(counts, ["closed", "total"]) || !Number.isInteger(counts.closed) || counts.closed !== counts.total || Number(counts.total) < 1
+      || !Array.isArray(verifyReceipt.metadataSnapshot) || !isSha(verifyReceipt.metadataSnapshotDigest, 64) || !isRecord(verifyReceipt.paneFingerprint)
+      || !isRecord(verifyReceipt.activeRunFingerprint) || !isSha(verifyReceipt.runtimeFingerprintDigest, 64)
+      || !nonempty(verifyReceipt.configPath) || !isSha(verifyReceipt.configSha256, 64) || !Number.isInteger(verifyReceipt.configBytes) || Number(verifyReceipt.configBytes) < 1
+      || !Number.isInteger(verifyReceipt.configDev) || !Number.isInteger(verifyReceipt.configIno) || !Number.isInteger(verifyReceipt.configSize) || !Number.isInteger(verifyReceipt.configRevision)
+      || !isSha(verifyReceipt.verifyCommandDigest, 64) || verifyReceipt.verifyCommandDigest !== createHash("sha256").update(String(verifyReceipt.command)).digest("hex")
+      || !isSha(verifyReceipt.verifyPlanDigest, 64) || !isRecord(verifyReceipt.verifyPlan) || !isRecord(verifyReceipt.executionEnvironment)
+      || !termination || !exactKeys(termination, ["pid", "pgid", "descendantPids", "descendantPgids", "signals", "groupGone", "timedOut"]) || !signals
+      || (termination.pid !== null && (!Number.isInteger(termination.pid) || Number(termination.pid) < 1))
+      || (termination.pgid !== null && (!Number.isInteger(termination.pgid) || Number(termination.pgid) < 1))
+      || !Array.isArray(termination.descendantPids) || termination.descendantPids.some((pid) => !Number.isInteger(pid) || pid < 1)
+      || !Array.isArray(termination.descendantPgids) || termination.descendantPgids.some((pgid) => !Number.isInteger(pgid) || pgid < 1)
+      || termination.pid !== termination.pgid || termination.groupGone !== true || typeof termination.timedOut !== "boolean"
+      || signals.length < 2 || signals.some((entry) => !isRecord(entry)
+        || !exactKeys(entry, entry.error === undefined ? ["signal", "targetPgid", "attempted", "delivered"] : ["signal", "targetPgid", "attempted", "delivered", "error"])
+        || !["SIGTERM", "SIGKILL"].includes(String(entry.signal)) || (entry.targetPgid !== null && (!Number.isInteger(entry.targetPgid) || Number(entry.targetPgid) < 1))
+        || typeof entry.attempted !== "boolean" || typeof entry.delivered !== "boolean"
+        || (entry.error !== undefined && !nonempty(entry.error, 4096)))
+      || !Array.isArray(verifyReceipt.executionCleanupErrors)
+      || verifyReceipt.executionCleanupErrors.length !== 0
+      || !isSha(verifyReceipt.diffSha256, 64) || verifyReceipt.exitCode !== 0 || !Number.isInteger(verifyReceipt.diffBytes) || Number(verifyReceipt.diffBytes) < 0
+      || typeof verifyReceipt.stdout !== "string" || verifyReceipt.stdout.length > 16_384 || !Number.isInteger(verifyReceipt.stdoutBytes) || typeof verifyReceipt.stdoutTruncated !== "boolean"
+      || typeof verifyReceipt.stderr !== "string" || verifyReceipt.stderr.length > 16_384 || !Number.isInteger(verifyReceipt.stderrBytes) || typeof verifyReceipt.stderrTruncated !== "boolean"
+      || !isTimestamp(verifyReceipt.startedAt) || !isTimestamp(verifyReceipt.completedAt)) {
+      throw new AutopilotStateError("INVALID_STATE", "delivery-verify receipt v2 identity/verdict/HEAD 无效");
+    }
+    if (!nonempty(verifyReceipt.deliveryManifestPath) || path.resolve(verifyReceipt.deliveryManifestPath) !== path.join(context.runtimeRoot, "delivery.json")
+      || !nonempty(verifyReceipt.prdPath) || !path.isAbsolute(verifyReceipt.prdPath)
+      || !nonempty(verifyReceipt.deliveryBindingPath) || path.resolve(verifyReceipt.deliveryBindingPath) !== path.join(context.runtimeRoot, DELIVERY_BINDING_FILE)
+      || !nonempty(verifyReceipt.splitPath) || !path.isAbsolute(verifyReceipt.splitPath) || !nonempty(verifyReceipt.diffPath)
+      || path.dirname(path.resolve(verifyReceipt.diffPath)) !== path.dirname(path.resolve(verify.path!))) {
+      throw new AutopilotStateError("INVALID_STATE", "delivery-verify receipt v2 artifact paths 无效");
+    }
+    const canonicalArgv = parseVerifyCommand(String(verifyReceipt.command));
+    if (canonicalVerifyCommand(canonicalArgv) !== verifyReceipt.command || canonicalEvidenceJson(canonicalArgv) !== canonicalEvidenceJson(verifyReceipt.commandArgv)) {
+      throw new AutopilotStateError("INVALID_STATE", "delivery-verify command canonical argv binding invalid");
+    }
+    // Static state validation proves the stored envelope is structurally self-consistent.
+    // Live executable/config/input identities are independently reconstructed by
+    // validateFinalEvidenceForPublication immediately before the completion CAS.
+    if (storedVerifyPlanDigest(verifyReceipt.verifyPlan as any) !== verifyReceipt.verifyPlanDigest) {
+      throw new AutopilotStateError("INVALID_STATE", "delivery-verify stored plan structural digest invalid");
+    }
+    const storedPlan = verifyReceipt.verifyPlan as Record<string, unknown>;
+    const storedInventory = Array.isArray(storedPlan.inventory) ? storedPlan.inventory : undefined;
+    if (storedPlan.schemaVersion !== 2 || storedPlan.cwd !== context.worktreePath || storedPlan.reviewedHead !== verifyReceipt.reviewedHead
+      || storedPlan.canonicalCommand !== verifyReceipt.command || !storedInventory || !isSha(storedPlan.inventoryDigest, 64) || !isSha(storedPlan.digest, 64)) {
+      throw new AutopilotStateError("INVALID_STATE", "delivery-verify reviewed-commit plan binding invalid");
+    }
+    const seenInputs = new Set<string>();
+    for (const input of storedInventory) {
+      if (!isRecord(input) || !exactKeys(input, ["path", "sha256", "dev", "ino", "size", "repositoryPath", "gitBlobOid", "gitMode"])
+        || !nonempty(input.repositoryPath, 4096) || path.isAbsolute(String(input.repositoryPath)) || String(input.repositoryPath).includes("\\")
+        || path.posix.normalize(String(input.repositoryPath)) !== input.repositoryPath || seenInputs.has(String(input.repositoryPath))
+        || path.resolve(String(input.path)) !== path.join(context.worktreePath, ...String(input.repositoryPath).split("/"))
+        || !isSha(input.sha256, 64) || !(isSha(input.gitBlobOid, 40) || isSha(input.gitBlobOid, 64)) || !["100644", "100755"].includes(String(input.gitMode))
+        || !Number.isInteger(input.dev) || !Number.isInteger(input.ino) || !Number.isInteger(input.size) || Number(input.size) < 0) {
+        throw new AutopilotStateError("INVALID_STATE", "delivery-verify Git/worktree input inventory invalid");
+      }
+      seenInputs.add(String(input.repositoryPath));
+    }
+    if (canonicalEvidenceDigest(storedInventory) !== storedPlan.inventoryDigest) throw new AutopilotStateError("INVALID_STATE", "delivery-verify input inventory digest invalid");
+    const metadata = verifyReceipt.metadataSnapshot as unknown[]; const seenMetadata = new Set<string>();
+    for (const entry of metadata) {
+      if (!isRecord(entry) || !exactKeys(entry, ["path", "sha256", "bytes"]) || !nonempty(entry.path, 4096) || path.isAbsolute(entry.path)
+        || !String(entry.path).startsWith(".pi-subagents/") || String(entry.path).includes("\\") || path.posix.normalize(String(entry.path)) !== entry.path
+        || seenMetadata.has(String(entry.path)) || !isSha(entry.sha256, 64) || !Number.isInteger(entry.bytes) || Number(entry.bytes) < 0) {
+        throw new AutopilotStateError("INVALID_STATE", "delivery-verify metadata entry invalid/duplicate/outside .pi-subagents");
+      }
+      seenMetadata.add(String(entry.path));
+    }
+    if (canonicalEvidenceDigest(metadata) !== verifyReceipt.metadataSnapshotDigest) throw new AutopilotStateError("INVALID_STATE", "delivery-verify metadata digest invalid");
+    const freshMetadata = snapshotControllerMetadata(context.worktreePath);
+    if (canonicalEvidenceJson(freshMetadata) !== canonicalEvidenceJson(metadata)) throw new AutopilotStateError("IDENTITY_DRIFT", "delivery-verify metadata no longer matches current authority");
+    const paneKeys = ["apiVersion", "trust", "state", "ownership", "safeToClose", "projectRoot", "bindingPath", "binding", "runtime"];
+    const activeKeys = ["paneStatus", "runId", "childRunId", "taskId", "kind", "controllerAttemptId", "commitSha", "artifactDir", "statePath", "error"];
+    if (!exactKeys(verifyReceipt.paneFingerprint as Record<string, unknown>, paneKeys) || !exactKeys(verifyReceipt.activeRunFingerprint as Record<string, unknown>, activeKeys)
+      || canonicalEvidenceDigest({ pane: verifyReceipt.paneFingerprint, active: verifyReceipt.activeRunFingerprint }) !== verifyReceipt.runtimeFingerprintDigest) {
+      throw new AutopilotStateError("INVALID_STATE", "delivery-verify runtime fingerprint shape/digest invalid");
+    }
+    const configPath = path.resolve(String(verifyReceipt.configPath));
+    let configRead: ReturnType<typeof readStableNoFollow>;
+    try { configRead = readStableNoFollow(configPath, "delivery verify config", context.runtimeRoot); }
+    catch (error) { throw new AutopilotStateError("IDENTITY_DRIFT", `delivery-verify config authority unreadable:${(error as Error).message}`); }
+    let configValue: any;
+    try { configValue = JSON.parse(configRead.bytes.toString("utf8")); } catch { throw new AutopilotStateError("INVALID_STATE", "delivery-verify config JSON invalid"); }
+    if (configPath !== path.join(context.runtimeRoot, "config.json") || configRead.sha256 !== verifyReceipt.configSha256
+      || configRead.bytes.length !== verifyReceipt.configBytes || configRead.dev !== verifyReceipt.configDev || configRead.ino !== verifyReceipt.configIno
+      || configValue?.revision !== verifyReceipt.configRevision || configValue?.verifyCommandDigest !== verifyReceipt.verifyCommandDigest
+      || configValue?.verifyCommand !== verifyReceipt.command) {
+      throw new AutopilotStateError("IDENTITY_DRIFT", "delivery-verify config authority drift");
+    }
+    const diffBytes = readHashedFile(path.resolve(verifyReceipt.diffPath), verifyReceipt.diffSha256, "delivery cumulative diff");
+    readHashedFile(path.resolve(verifyReceipt.splitPath), verifyReceipt.splitSha256, "delivery split manifest");
+    readHashedFile(path.resolve(verifyReceipt.deliveryManifestPath), verifyReceipt.deliveryManifestSha256, "delivery manifest receipt binding");
+    readHashedFile(path.resolve(verifyReceipt.deliveryBindingPath), verifyReceipt.deliveryBindingSha256, "delivery binding receipt binding");
+    readHashedFile(path.resolve(verifyReceipt.prdPath), verifyReceipt.prdSha256, "delivery PRD receipt binding");
+    if (diffBytes.length !== verifyReceipt.diffBytes
+      || Buffer.byteLength(String(verifyReceipt.stdout), "utf8") > Number(verifyReceipt.stdoutBytes)
+      || Buffer.byteLength(String(verifyReceipt.stderr), "utf8") > Number(verifyReceipt.stderrBytes)
+      || (verifyReceipt.stdoutTruncated === false && Buffer.byteLength(String(verifyReceipt.stdout), "utf8") !== verifyReceipt.stdoutBytes)
+      || (verifyReceipt.stderrTruncated === false && Buffer.byteLength(String(verifyReceipt.stderr), "utf8") !== verifyReceipt.stderrBytes)) throw new AutopilotStateError("INVALID_STATE", "delivery-verify byte/truncation invariants invalid");
+    if (expectedState && (verifyReceipt.ownerToken !== expectedState.ownerToken
+      || verifyReceipt.controllerAttemptId !== expectedState.attempt?.runToAttentionId || verifyReceipt.deliveryManifestPath !== expectedState.deliveryManifestPath
+      || verifyReceipt.deliveryManifestSha256 !== expectedState.deliveryManifestSha256
+      || verifyReceipt.deliveryBindingSha256 !== expectedState.deliveryBindingSha256 || verifyReceipt.prdPath !== expectedState.prdPath
+      || verifyReceipt.prdSha256 !== expectedState.prdSha256 || verifyReceipt.baselineHead !== expectedState.planningBaseline
+      || verifyReceipt.splitPath !== (readDeliveryManifestSnapshot(expectedState.deliveryManifestPath!)?.manifest.splitManifestPath)
+      || verifyReceipt.splitSha256 !== (readDeliveryManifestSnapshot(expectedState.deliveryManifestPath!)?.manifest.splitSha256)
+      || verifyReceipt.reviewedHead !== gitHead(context.worktreePath) || verifyReceipt.branchPostHead !== gitHead(context.worktreePath)
+      || verifyReceipt.mainPostHead !== gitHead(context.repositoryRoot))) {
+      throw new AutopilotStateError("INVALID_STATE", "delivery-verify receipt v2 state authority binding 无效");
+    }
+    reviewedHead = verifyReceipt.reviewedHead;
   }
   const reviewReceipt = receipts.get("review")!;
-  const reviewKeys = ["schemaVersion", "kind", "runId", "verifyRunId", "verdict", "epicId", "reviewedHead"] as const;
-  if (!exactKeys(reviewReceipt, reviewKeys) || reviewReceipt.schemaVersion !== 1 || reviewReceipt.kind !== "final-review"
-    || reviewReceipt.runId !== review.runId || reviewReceipt.verifyRunId !== verify.runId || reviewReceipt.verdict !== "pass"
-    || reviewReceipt.epicId !== context.epicId || reviewReceipt.reviewedHead !== verifyReceipt.reviewedHead) {
-    throw new AutopilotStateError("INVALID_STATE", "final-review receipt v1 identity/verdict/HEAD 无效");
+  if (reviewReceipt.schemaVersion === 1) {
+    const reviewKeys = ["schemaVersion", "kind", "runId", "verifyRunId", "verdict", "epicId", "reviewedHead"] as const;
+    if (!exactKeys(reviewReceipt, reviewKeys) || reviewReceipt.kind !== "final-review"
+      || reviewReceipt.runId !== review.runId || reviewReceipt.verifyRunId !== verify.runId || reviewReceipt.verdict !== "pass"
+      || reviewReceipt.epicId !== context.epicId || reviewReceipt.reviewedHead !== reviewedHead) {
+      throw new AutopilotStateError("INVALID_STATE", "final-review receipt v1 identity/verdict/HEAD 无效");
+    }
+  } else {
+    const reviewKeys = ["schemaVersion", "kind", "runId", "verifyRunId", "verdict", "epicId", "reviewedHead", "requestId", "ownerRunId", "nodeId", "childRunId", "agent", "model", "effort", "usage",
+      "baseLaunchContractDigest", "basePreflightProjectionDigest", "actualLaunchContractDigest", "launchContractPath", "launchContractSha256", "runtimeBoundary", "requestSha256", "requestProjectionDigest", "requestSchemaDigest", "responsePath", "responseSha256",
+      "verifySha256", "prdSha256", "diffSha256", "stateRevision", "transientRetryCount", "acceptanceChecks", "issues", "summary", "createdAt"] as const;
+    if (!exactKeys(reviewReceipt, reviewKeys) || reviewReceipt.schemaVersion !== 2 || reviewReceipt.kind !== "final-review"
+      || reviewReceipt.runId !== review.runId || reviewReceipt.verifyRunId !== verify.runId || reviewReceipt.verdict !== "pass"
+      || reviewReceipt.epicId !== context.epicId || reviewReceipt.reviewedHead !== reviewedHead || reviewReceipt.requestId !== review.runId
+      || reviewReceipt.ownerRunId !== verifyReceipt.controllerAttemptId || reviewReceipt.nodeId !== `final-review:${context.epicId}:${reviewReceipt.runId}`
+      || !nonempty(reviewReceipt.childRunId, 256) || reviewReceipt.agent !== "pi-workflow.final-reviewer" || !nonempty(reviewReceipt.model, 256) || !nonempty(reviewReceipt.effort, 32)
+      || !isRecord(reviewReceipt.usage) || Object.values(reviewReceipt.usage).some((item) => typeof item !== "number" || !Number.isFinite(item))
+      || !isSha(reviewReceipt.baseLaunchContractDigest, 64) || !isSha(reviewReceipt.basePreflightProjectionDigest, 64) || !isSha(reviewReceipt.actualLaunchContractDigest, 64) || reviewReceipt.runtimeBoundary !== "exact-pinned-subagent-prompt-runtime"
+      || !nonempty(reviewReceipt.launchContractPath) || !isSha(reviewReceipt.launchContractSha256, 64)
+      || !isSha(reviewReceipt.requestSha256, 64) || !isSha(reviewReceipt.requestProjectionDigest, 64) || !isSha(reviewReceipt.requestSchemaDigest, 64)
+      || !nonempty(reviewReceipt.responsePath) || !isSha(reviewReceipt.responseSha256, 64)
+      || !Number.isInteger(reviewReceipt.stateRevision) || !Number.isInteger(reviewReceipt.transientRetryCount) || Number(reviewReceipt.transientRetryCount) < 0 || Number(reviewReceipt.transientRetryCount) > 2
+      || reviewReceipt.verifySha256 !== verify.sha256
+      || reviewReceipt.prdSha256 !== verifyReceipt.prdSha256 || !isSha(reviewReceipt.diffSha256, 64) || reviewReceipt.diffSha256 !== verifyReceipt.diffSha256
+      || !Array.isArray(reviewReceipt.acceptanceChecks) || reviewReceipt.acceptanceChecks.length < 1 || !Array.isArray(reviewReceipt.issues)
+      || reviewReceipt.issues.some((issue) => isRecord(issue) && ["blocker", "major"].includes(String(issue.severity)))
+      || !nonempty(reviewReceipt.summary, 8192) || !isTimestamp(reviewReceipt.createdAt)) {
+      throw new AutopilotStateError("INVALID_STATE", "final-review receipt v2 identity/verdict/evidence 无效");
+    }
+    const requestSha = reviewReceipt.requestSha256 as string; const launchPath = reviewReceipt.launchContractPath as string; const launchSha = reviewReceipt.launchContractSha256 as string;
+    const responsePath = path.resolve(reviewReceipt.responsePath as string);
+    if (path.dirname(responsePath) !== path.dirname(review.path!) || responsePath !== path.join(path.dirname(review.path!), "response.json")) throw new AutopilotStateError("INVALID_STATE", "final-review response path invalid");
+    const request = parseStrictReceipt(readHashedFile(path.join(path.dirname(review.path!), "request.json"), requestSha, "final-review request"), "final-review request");
+    const response = parseStrictReceipt(readHashedFile(responsePath, reviewReceipt.responseSha256 as string, "final-review response"), "final-review response");
+    const launch = parseStrictReceipt(readHashedFile(path.resolve(launchPath), launchSha, "final-review launch contract"), "final-review launch contract");
+    if (canonicalEvidenceDigest(request) !== reviewReceipt.requestProjectionDigest || canonicalEvidenceDigest(request.result && isRecord(request.result) ? request.result.schema : undefined) !== reviewReceipt.requestSchemaDigest
+      || response.requestId !== reviewReceipt.requestId || response.ownerRunId !== reviewReceipt.ownerRunId || response.nodeId !== reviewReceipt.nodeId
+      || response.runId !== reviewReceipt.childRunId || response.agent !== reviewReceipt.agent || response.model !== `${reviewReceipt.model}:${reviewReceipt.effort}`
+      || response.thinking !== reviewReceipt.effort || response.launchContractDigest !== reviewReceipt.actualLaunchContractDigest || response.status !== "completed"
+      || !isRecord(response.result) || response.result.kind !== "structured" || canonicalEvidenceJson(response.result.value) !== canonicalEvidenceJson({ runId: verify.runId, verdict: reviewReceipt.verdict, acceptanceChecks: reviewReceipt.acceptanceChecks, issues: reviewReceipt.issues, summary: reviewReceipt.summary })) {
+      throw new AutopilotStateError("INVALID_STATE", "final-review raw response/request projection binding invalid");
+    }
+    if (request.requestId !== reviewReceipt.requestId || request.ownerRunId !== verifyReceipt.controllerAttemptId || request.nodeId !== `final-review:${context.epicId}:${reviewReceipt.runId}`
+      || request.agent !== reviewReceipt.agent || request.context !== "fresh" || request.cwd !== context.worktreePath || request.model !== reviewReceipt.model || request.thinking !== reviewReceipt.effort
+      || request.artifacts !== false || !isRecord(request.result) || request.result.kind !== "structured"
+      || launch.schemaVersion !== 2 || launch.kind !== "final-reviewer-launch-contract" || launch.baseLaunchContractDigest !== reviewReceipt.baseLaunchContractDigest
+      || launch.publicRecomputedLaunchContractDigest !== reviewReceipt.actualLaunchContractDigest
+      || launch.baseLaunchContractDigest !== reviewReceipt.actualLaunchContractDigest
+      || launch.basePreflightProjectionDigest !== reviewReceipt.basePreflightProjectionDigest || !isRecord(launch.basePreflightProjection)
+      || !isRecord(launch.resolvedContractProjection) || !isSha(launch.resolvedContractProjectionDigest, 64)
+      || finalReviewerBaseProjectionDigest(launch.basePreflightProjection as unknown as FinalReviewerBaseProjection) !== reviewReceipt.basePreflightProjectionDigest
+      || finalReviewerBaseProjectionDigest(launch.resolvedContractProjection as unknown as FinalReviewerBaseProjection) !== launch.resolvedContractProjectionDigest
+      || canonicalEvidenceJson(launch.resolvedContractProjection) !== canonicalEvidenceJson(launch.basePreflightProjection)
+      || launch.actualLaunchContractDigest !== reviewReceipt.actualLaunchContractDigest) {
+      throw new AutopilotStateError("INVALID_STATE", "final-review request/launch contract authority invalid");
+    }
+    const projection = launch.basePreflightProjection as unknown as FinalReviewerBaseProjection;
+    if (projection.runId !== request.requestId || projection.agent.source !== "project"
+      || projection.agent.filePath !== path.resolve(path.join(path.dirname(new URL(import.meta.url).pathname), "..", "..", ".pi", "agents", "final-reviewer.md"))
+      || projection.context !== "fresh" || projection.model !== reviewReceipt.model || projection.thinking !== reviewReceipt.effort
+      || projection.roots.cwd !== context.worktreePath || projection.roots.outputPath !== null
+      || canonicalEvidenceJson(projection.effectiveTools) !== canonicalEvidenceJson(["find", "grep", "ls", "read", "structured_output"])
+      || canonicalEvidenceJson(projection.internalTools) !== canonicalEvidenceJson(["structured_output"])
+      || projection.configuredExtensions.length !== 0 || projection.toolExtensionPaths.length !== 0 || projection.effectiveMcpTools.length !== 0
+      || projection.disableAmbientExtensions !== true || projection.capabilityAudit.extensionsDenied !== true
+      || canonicalEvidenceJson(projection.capabilityCeiling.allowedTools) !== canonicalEvidenceJson(["find", "grep", "ls", "read"])
+      || canonicalEvidenceJson(projection.capabilityCeiling.allowedAgents) !== canonicalEvidenceJson(["pi-workflow.final-reviewer"])
+      || projection.capabilityCeiling.denyExtensions !== true || !projection.capabilityCeiling.sources.includes("pi-workflow-final-reviewer")
+      || canonicalEvidenceJson(projection.outputSchema) !== canonicalEvidenceJson(request.result.schema)) {
+      throw new AutopilotStateError("INVALID_STATE", "final-review public base preflight projection invalid");
+    }
+    if (expectedState) {
+      const candidateRevision = expectedState.revision;
+      const reviewRevision = Number(reviewReceipt.stateRevision);
+      const reviewRetryCount = Number(reviewReceipt.transientRetryCount);
+      const verifyRevision = Number(verifyReceipt.stateRevision);
+      const verifyRetryCount = Number(verifyReceipt.initialTransientRetryCount);
+      const retryDelta = reviewRetryCount - verifyRetryCount;
+      if (!expectedState.attempt || verifyRetryCount > reviewRetryCount || retryDelta < 0 || retryDelta > 2
+        || reviewRevision !== verifyRevision + retryDelta
+        || candidateRevision !== reviewRevision + 1
+        || expectedState.attempt.transientRetryCount !== reviewRetryCount) {
+        throw new AutopilotStateError("INVALID_STATE", "final-review retry/revision progression invalid");
+      }
+    }
+    const criteria = extractAcceptanceCriteriaForState(readHashedFile(path.resolve(verifyReceipt.prdPath as string), verifyReceipt.prdSha256 as string, "final review PRD").toString("utf8"));
+    const checks = reviewReceipt.acceptanceChecks as unknown[]; const seen = new Set<string>();
+    for (const check of checks) {
+      if (!isRecord(check) || !exactKeys(check, ["criterion", "status", "evidence"]) || typeof check.criterion !== "string" || !criteria.includes(check.criterion)
+        || seen.has(check.criterion) || check.status !== "pass" || !nonempty(check.evidence, 8192)) throw new AutopilotStateError("INVALID_STATE", "final-review acceptance checks invalid");
+      seen.add(check.criterion);
+    }
+    if (checks.length !== criteria.length || criteria.some((criterion) => !seen.has(criterion)) || reviewReceipt.issues.some((issue) => !strictReviewIssue(issue))) throw new AutopilotStateError("INVALID_STATE", "final-review exact acceptance/issue coverage invalid");
   }
   return { verify, review };
 }
@@ -424,7 +782,7 @@ export function validateAutopilotState(value: unknown, context: AutopilotContext
   }
 
   let finalEvidence: AutopilotFinalEvidence | undefined;
-  if (value.finalEvidence !== undefined) finalEvidence = validateFinalEvidence(value.finalEvidence, context);
+  if (value.finalEvidence !== undefined) finalEvidence = validateFinalEvidence(value.finalEvidence, context, value as unknown as AutopilotState);
   if (value.phase === "complete-awaiting-close") {
     if (!finalEvidence || control || attention) throw new AutopilotStateError("INVALID_STATE", "complete state 必须有强绑定 verify/review evidence 且无 control/attention");
   } else if (finalEvidence) {
@@ -432,6 +790,43 @@ export function validateAutopilotState(value: unknown, context: AutopilotContext
   }
   if (!isTimestamp(value.createdAt) || !isTimestamp(value.updatedAt)) throw new AutopilotStateError("INVALID_STATE", "timestamps 无效");
   return value as unknown as AutopilotState;
+}
+
+export async function validateFinalEvidenceForPublication(
+  state: AutopilotState,
+  context: AutopilotContext,
+  deps: {
+    paneStatus(): Promise<unknown>;
+    inspectRun(): any;
+    validateReviewerPreflight?: (input: any, ctx: any, expected: { agentFile: string; cwd: string; model: string; effort: string; trustedRuntimeExtensions?: string[] }) => Promise<any>;
+  },
+): Promise<void> {
+  const validated = (() => {
+    try { assertDefaultGitIndexFlags(context.worktreePath); return validateAutopilotState(state, context); }
+    catch (error) { if (error instanceof AutopilotStateError) throw error; throw new AutopilotStateError("IDENTITY_DRIFT", `repository index flag inspection failed:${(error as Error).message}`); }
+  })();
+  if (validated.phase !== "complete-awaiting-close" || !validated.finalEvidence?.verify?.path || !validated.finalEvidence.review?.path) throw new AutopilotStateError("INVALID_STATE", "publication requires exact complete final evidence");
+  const verify = parseStrictReceipt(readHashedFile(validated.finalEvidence.verify.path, validated.finalEvidence.verify.sha256!, "publication verify"), "publication verify");
+  const freshPlan = resolveVerifyPlan(context.worktreePath, parseVerifyCommand(String(verify.command)), String(verify.reviewedHead));
+  if (canonicalEvidenceJson(freshPlan) !== canonicalEvidenceJson(verify.verifyPlan) || freshPlan.digest !== verify.verifyPlanDigest) {
+    throw new AutopilotStateError("IDENTITY_DRIFT", "fresh verify executable/config/input inventory reconstruction drift");
+  }
+  const expected = { pane: verify.paneFingerprint, active: verify.activeRunFingerprint, digest: verify.runtimeFingerprintDigest };
+  const fresh = captureDeliveryRuntimeAuthority(await deps.paneStatus(), context, deps.inspectRun());
+  if (canonicalEvidenceJson(fresh) !== canonicalEvidenceJson(expected)) throw new AutopilotStateError("IDENTITY_DRIFT", "fresh public pane/active publication authority drift");
+  const review = parseStrictReceipt(readHashedFile(validated.finalEvidence.review.path, validated.finalEvidence.review.sha256!, "publication review"), "publication review");
+  const requestPath = path.join(path.dirname(validated.finalEvidence.review.path), "request.json");
+  const request = parseStrictReceipt(readHashedFile(requestPath, String(review.requestSha256), "publication request"), "publication request");
+  const launch = parseStrictReceipt(readHashedFile(String(review.launchContractPath), String(review.launchContractSha256), "publication launch"), "publication launch");
+  const projection = launch.resolvedContractProjection as FinalReviewerBaseProjection;
+  const result = deps.validateReviewerPreflight
+    ? await deps.validateReviewerPreflight(request, { sessionManager: { getSessionId: () => undefined } }, {
+      agentFile: projection.agent.filePath, cwd: context.worktreePath, model: String(review.model), effort: String(review.effort), trustedRuntimeExtensions: projection.runtimeExtensions,
+    })
+    : await validatePersistedFinalReviewerPublicPreflight(request, {
+      agentFile: projection.agent.filePath, cwd: context.worktreePath, model: String(review.model), effort: String(review.effort), trustedRuntimeExtensions: projection.runtimeExtensions,
+    }, projection);
+  if (!result.ok || result.baseLaunchContractDigest !== review.actualLaunchContractDigest) throw new AutopilotStateError("IDENTITY_DRIFT", `fresh public launch publication recomputation failed:${result.ok ? "digest drift" : result.error}`);
 }
 
 function assertContext(context: AutopilotContext): void {
@@ -446,6 +841,18 @@ function ensureRuntime(context: AutopilotContext): void {
   assertCanonicalDirectory(path.dirname(context.runtimeRoot), "runtime parent");
   assertCanonicalDirectory(context.runtimeRoot, "runtime root");
   assertContext(context);
+}
+
+export function assertCurrentDeliveryBranch(state: AutopilotState, context: AutopilotContext): { branchRef: string; branchHead: string; worktreeHead: string; mainHead: string } {
+  const run = (cwd: string, args: string[]): string => {
+    const result = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    if (result.status !== 0) throw new AutopilotStateError("DELIVERY_IDENTITY_DRIFT", `git ${args[0]} failed:${result.stderr.trim()}`);
+    return result.stdout.trim();
+  };
+  const branchRef = run(context.worktreePath, ["symbolic-ref", "-q", "HEAD"]); const expected = `refs/heads/${state.branch}`;
+  const worktreeHead = run(context.worktreePath, ["rev-parse", "HEAD"]); const branchHead = run(context.repositoryRoot, ["rev-parse", "--verify", expected]); const mainHead = run(context.repositoryRoot, ["rev-parse", "HEAD"]);
+  if (branchRef !== expected || branchHead !== worktreeHead || !isSha(branchHead, 40) || !isSha(mainHead, 40)) throw new AutopilotStateError("DELIVERY_IDENTITY_DRIFT", "delivery symbolic branch/ref/HEAD drift");
+  return { branchRef, branchHead, worktreeHead, mainHead };
 }
 
 function defaultDeliveryIdentityInspection(state: AutopilotState, context: AutopilotContext): DeliveryIdentityInspection {
@@ -471,11 +878,12 @@ function defaultDeliveryIdentityInspection(state: AutopilotState, context: Autop
   const layout = resolveEpicWorktreeLayout(context.repositoryRoot, context.epicId, { worktreeRoot: context.worktreeBase });
   const children = bd.children(context.repositoryRoot, context.epicId);
   const dependencyEdges = bd.dependencyEdges(context.repositoryRoot, snapshot.manifest.tasks.map((task) => task.id));
-  const worktreeHead = gitHead(context.worktreePath);
+  const authority = assertCurrentDeliveryBranch(state, context);
+  const worktreeHead = authority.worktreeHead;
   if (!worktreeHead || !/^[0-9a-f]{40}$/.test(worktreeHead)) throw new AutopilotStateError("DELIVERY_IDENTITY_DRIFT", "delivery-bound worktree HEAD missing");
   const graphInspection = validateDeliveryBinding({
     manifest: snapshot.manifest, layout, repositoryRoot: context.repositoryRoot, children, dependencyEdges,
-    head: gitHead(context.repositoryRoot), worktreeHead, receipt, manifestSha256: snapshot.sha256,
+    head: authority.mainHead, worktreeHead, receipt, manifestSha256: snapshot.sha256,
   });
   const effectivePhase = state.phase === "awaiting-human" ? state.suspendedPhase : state.phase;
   const worktreeHeadRelation = worktreeHead === state.planningBaseline ? "exact-baseline" : "descendant";
@@ -560,7 +968,7 @@ export function freshResumedAutopilotAttempt(previous: AutopilotAttempt, policy:
     devAttempt: 0,
     reviewAttempt: 0,
     repairCount: policy.repairCount === "preserve" ? previous.repairCount : 0,
-    transientRetryCount: 0,
+    transientRetryCount: previous.transientRetryCount,
     ...(policy.currentTask === "preserve" && previous.issueFingerprint && previous.consecutiveFingerprint && previous.consecutiveCount
       ? { issueFingerprint: previous.issueFingerprint, consecutiveFingerprint: previous.consecutiveFingerprint, consecutiveCount: previous.consecutiveCount }
       : {}),
@@ -571,7 +979,7 @@ function isFreshResumedAttempt(previous: AutopilotAttempt, next: AutopilotAttemp
   return next.runToAttentionId !== previous.runToAttentionId
     && next.previousControllerAttemptId === previous.runToAttentionId
     && next.controllerAttempt === previous.controllerAttempt + 1
-    && next.devAttempt === 0 && next.reviewAttempt === 0 && next.transientRetryCount === 0
+    && next.devAttempt === 0 && next.reviewAttempt === 0 && next.transientRetryCount === previous.transientRetryCount
     && (next.currentTaskId === previous.currentTaskId || next.currentTaskId === undefined)
     && (next.currentTaskId === previous.currentTaskId
       ? next.issueFingerprint === previous.issueFingerprint

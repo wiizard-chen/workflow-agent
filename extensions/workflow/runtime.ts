@@ -472,6 +472,39 @@ export function assertSplitterRuntimeBoundary(repo: string): void {
   }
 }
 
+/**
+ * Validate the bundled final-reviewer source and mutable launch overlays not
+ * represented by the public base preflight digest.
+ */
+export function assertFinalReviewerRuntimeBoundary(repo: string): void {
+  const source = path.join(bundledAgentsDir(), "final-reviewer.md");
+  const canonicalSource = fs.realpathSync(source);
+  if (canonicalSource !== path.resolve(source)) throw new Error(`final-reviewer agent source 不是 canonical bundled path:${source}`);
+  const fm = splitterFrontmatter(source);
+  if (fm.name !== "final-reviewer" || fm.package !== "pi-workflow" || fm.systemPromptMode !== "replace" || fm.inheritSkills !== "false") {
+    throw new Error(`final-reviewer agent provenance/frontmatter 无效:${source}`);
+  }
+  const tools = (fm.tools ?? "").split(",").map((item) => item.trim()).filter(Boolean);
+  if (JSON.stringify(tools) !== JSON.stringify(SPLITTER_EFFECTIVE_TOOLS)) throw new Error(`final-reviewer effective tools 无效:${tools.join(",")}`);
+  if (fm.extensions !== "[]") throw new Error("final-reviewer 必须显式 extensions: [] 禁止继承 ambient extensions");
+  const text = fs.readFileSync(source, "utf8");
+  if (!text.includes("pi-workflow-final-review-v2")) throw new Error("final-reviewer V2 contract marker missing");
+  const refinement = path.join(repo, ".pi-subagents", "refinements", "pi-workflow.final-reviewer.md");
+  try { fs.lstatSync(refinement); throw new Error(`final-reviewer 禁止 project-local refinement overlay:${refinement}`); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  assertWorkflowAgentsUnshadowed(repo);
+  const projectSettings = nearestProjectSettings(repo);
+  for (const settingsPath of [
+    path.join(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent"), "settings.json"),
+    ...(projectSettings ? [projectSettings] : []),
+  ]) {
+    const settings = readJson(settingsPath); const subagents = settings?.subagents;
+    if (Array.isArray(subagents?.defaultExtensions) && subagents.defaultExtensions.length > 0) throw new Error(`final-reviewer 禁止 subagents.defaultExtensions (${settingsPath})`);
+    if (subagents?.disableBuiltins === true) throw new Error(`final-reviewer runtime 被禁用 (${settingsPath})`);
+    if (subagents?.agentOverrides && Object.prototype.hasOwnProperty.call(subagents.agentOverrides, "pi-workflow.final-reviewer")) throw new Error(`final-reviewer 禁止任何 settings override (${settingsPath})`);
+  }
+}
+
 export function agentRuntimeName(file: string): string | undefined {
   try {
     const text = fs.readFileSync(file, "utf8");

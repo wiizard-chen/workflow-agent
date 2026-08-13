@@ -328,7 +328,7 @@ console.log("\npublic project-pane API loader:");
     const loaded = await loadProjectPanesApi({
       sourceProjectRoot: root,
       agentHome,
-      explicitRoot: fakePackage,
+      explicitRoot: path.resolve(".pi/git/github.com/wiizard-chen/pi-subagents"),
       resolveHead: () => PINNED_PI_SUBAGENTS_COMMIT,
     });
     check("loader imports the actual public API file from the pinned Git path", loaded.PROJECT_PANES_API_VERSION === 1 && typeof loaded.openProjectPane === "function");
@@ -337,7 +337,7 @@ console.log("\npublic project-pane API loader:");
       await loadProjectPanesApi({
         sourceProjectRoot: root,
         agentHome,
-        explicitRoot: fakePackage,
+        explicitRoot: path.resolve(".pi/git/github.com/wiizard-chen/pi-subagents"),
         resolveHead: () => PINNED_PI_SUBAGENTS_COMMIT,
         importer: async () => ({ ...apiValue, PROJECT_PANES_API_VERSION: 2 }),
       });

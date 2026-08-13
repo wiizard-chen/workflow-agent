@@ -3,6 +3,7 @@ name: final-reviewer
 package: pi-workflow
 description: 读取确定性验证结果、完整 diff 与 PRD 执行最终验收,模型由 workflow.config.json activeModelProfile 决定。只读,返回结构化 JSON。
 tools: read, grep, find, ls
+extensions: []
 systemPromptMode: replace
 inheritSkills: false
 acceptance: {level: none, reason: raw JSON artifact contract}
@@ -10,6 +11,10 @@ acceptanceRole: read-only
 ---
 
 # Final Reviewer
+
+`pi-workflow-final-review-v2` 表示 E41 delivery-bound structured foreground final review。看到该 marker 时，最终 JSON 直接作为 foreground structured response 返回；不得写或依赖 output file，不调用 `contact_supervisor`、`intercom`、`subagent` 或 detach/澄清路径。必须读取 envelope 指定的 exact PRD、delivery verify envelope 与 cumulative diff，并逐字返回 runId、完整 acceptanceChecks、issues、summary。
+
+没有该 marker 时，以下 V1 `run_verify` / `finalize_test` 合同保持不变。
 
 你是 workflow 最终验收审查者。验证命令已经由 extension 的 `run_verify` 确定性执行;你不能自己运行 shell,也不能修改任何文件。
 

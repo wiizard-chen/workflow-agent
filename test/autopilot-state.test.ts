@@ -347,11 +347,12 @@ test("awaiting-human persists suspended phase and cannot reset a bound running d
     const unchanged = nextAutopilotState(attention, { phase: "running", suspendedPhase: undefined, attention: undefined, control: undefined });
     assert.throws(() => writeState(f.context, unchanged), /fresh controller attempt/);
     const resumedAttempt = freshResumedAutopilotAttempt(attention.attempt!, { runToAttentionId: "rta-resumed", currentTask: "preserve", repairCount: "preserve" });
-    assert.deepEqual(resumedAttempt, { ...attention.attempt, runToAttentionId: "rta-resumed", previousControllerAttemptId: attention.attempt!.runToAttentionId, controllerAttempt: 2, devAttempt: 0, reviewAttempt: 0, transientRetryCount: 0 });
+    assert.deepEqual(resumedAttempt, { ...attention.attempt, runToAttentionId: "rta-resumed", previousControllerAttemptId: attention.attempt!.runToAttentionId, controllerAttempt: 2, devAttempt: 0, reviewAttempt: 0, transientRetryCount: attention.attempt!.transientRetryCount });
     const resumed = nextAutopilotState(attention, { phase: "running", suspendedPhase: undefined, attention: undefined, control: undefined, attempt: resumedAttempt });
     writeState(f.context, resumed);
     assert.equal(readState(f.context)?.phase, "running");
-    assert.throws(() => freshResumedAutopilotAttempt(attention.attempt!, { runToAttentionId: attention.attempt!.runToAttentionId, currentTask: "clear", repairCount: "reset" }), /新的 runToAttentionId/);
+    const budgeted = { ...attention.attempt!, transientRetryCount: 2 };
+    assert.equal(freshResumedAutopilotAttempt(budgeted, { runToAttentionId: "rta-budget-preserved", currentTask: "preserve", repairCount: "preserve" }).transientRetryCount, 2);
   } finally { cleanup(f); }
 });
 

@@ -10,6 +10,7 @@ import {
   continueAutopilot, reconcileBeforeRole, requestControl, runToAttention, type ControllerDeps,
 } from "../extensions/workflow/autopilot-controller.ts";
 import { createAutopilotState, nextAutopilotState, readAutopilotState, resolveAutopilotContext, writeAutopilotState, type AutopilotAuthorityOptions, type AutopilotContext, type AutopilotState } from "../extensions/workflow/autopilot-state.ts";
+import { captureDeliveryRuntimeAuthority } from "../extensions/workflow/delivery-authority.ts";
 import { cmdWfContinue, cmdWfGo, cmdWfPause } from "../extensions/workflow/commands/autopilot.ts";
 import type { DeliveryManifest } from "../extensions/workflow/delivery.ts";
 import { ensureEpicWorktree } from "../extensions/workflow/epic-worktrees.ts";
@@ -23,6 +24,12 @@ const events = { emit() {}, on() { return () => {}; } };
 function sha(value: string): string { return createHash("sha256").update(value).digest("hex"); }
 function issue(id: string, assignee: string | null, status: bd.IssueStatus = "open"): bd.BdIssue {
   return { id, title: id, status, priority: 1, issue_type: "task", owner: null, assignee, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" };
+}
+function paneAuthority(worktree: string, bindingPath?: string) {
+  return { ok: true, data: { apiVersion: 1, trust: "human-verification-required", safeToClose: false, state: "open", ownership: "verified", projectRoot: worktree,
+    bindingPath: bindingPath ?? path.join(worktree, ".pi-subagents", "project-panes", "herdr.json"),
+    binding: { schemaVersion: 1, kind: "herdr-project-pane", paneId: "p1", projectRoot: worktree, openedAt: "2026-01-01T00:00:00Z", command: "pi" },
+    runtime: { paneId: "p1", agent: "pi", agentStatus: "idle", cwd: worktree, foregroundCwd: worktree, focused: true, terminalTitle: "pane" } } };
 }
 function fixture() {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wf-controller-")));
@@ -41,12 +48,13 @@ function fixture() {
     resolveLayout: () => ({ repositoryRoot: repo, epicId: context.epicId, branch: context.branch, branchRef: `refs/heads/${context.branch}`, worktreeBase: root, worktreePath: worktree }),
     validateDelivery: () => ({ manifest, closedTaskCount: tasks.filter((x) => x.status === "closed").length, totalTaskCount: tasks.length, prdSha256: HASH, splitSha256: HASH }),
     readDeliverySnapshot: () => ({ manifest, sha256: HASH, text: "manifest" }), readDeliveryBinding: () => ({ schemaVersion: 1, manifestSha256: HASH, repositoryRoot: repo, epicId: context.epicId, branch: context.branch, worktreePath: worktree, baselineHead: HEAD, createdAt: "2026-01-01T00:00:00Z" }),
-    paneStatus: async () => ({ ok: true, data: { state: "open", ownership: "verified", projectRoot: worktree, binding: { paneId: "p1", projectRoot: worktree }, runtime: { paneId: "p1", agentStatus: "idle" } } }),
+    paneStatus: async () => paneAuthority(worktree),
     inspectRun: () => active, git: (_command, args) => ({ status: 0, stdout: args[0] === "status" ? "" : `${HEAD}\n`, stderr: "" }), priorReview: () => undefined,
     runDev: async (input) => { order.push(`dev:${input.taskId}`); tasks = tasks.map((x) => x.id === input.taskId ? { ...x, assignee: "pi-workflow.reviewer" } : x); active = { paneStatus: "completed", statePath: context.statePath, runId: "dev-run", taskId: input.taskId, kind: "dev", controllerAttemptId: input.controllerAttemptId, commitSha: HEAD }; return { kind: "dev", outcome: "integrated", controllerAttemptId: input.controllerAttemptId, epicId: context.epicId, taskId: input.taskId, runId: "dev-run", childRunId: "child-dev", paneStatus: "completed", artifacts: {}, manifest: {} as any }; },
     runReview: async (input) => { order.push(`review:${input.taskId}`); tasks = tasks.map((x) => x.id === input.taskId ? { ...x, status: "closed", assignee: "pi-workflow.reviewer" } : x); active = { paneStatus: "completed", statePath: context.statePath, runId: "review-run", taskId: input.taskId, kind: "review", controllerAttemptId: input.controllerAttemptId, commitSha: HEAD }; return { kind: "review", outcome: "passed", controllerAttemptId: input.controllerAttemptId, epicId: context.epicId, taskId: input.taskId, runId: "review-run", childRunId: "child-review", paneStatus: "completed", artifacts: {}, review: {} as any, manifest: {} as any, fingerprint: HASH, closed: true }; },
     withControllerLease: async (_c, fn) => fn(), id: () => `id-${++id}`, now: () => `2026-01-01T00:00:${String(id).padStart(2, "0")}.000Z`,
     comment: (_r, target, text) => { comments.set(target, text); }, latestComment: (_r, target) => comments.get(target) ?? "",
+    validateFinalPublication: async () => {}, validateFinalState: () => {},
     finalStage: (_auto, _state, input) => ({ ...input, kind: "awaiting-human", reason: "final seam" }),
   };
   return { root, context, auto, manifest, deps, order, comments, get state() { return state; }, set state(v) { state = v; }, get tasks() { return tasks; }, set tasks(v) { tasks = v; }, get active() { return active; }, set active(v) { active = v; } };
@@ -90,7 +98,7 @@ test("filesystem-backed two-task boundary reconciles real active.json against pr
     const firstDir = path.join(context.runsRoot, "review-1"); fs.mkdirSync(firstDir, { recursive: true }); let active = createPaneRunState(context, { runId: "review-1", taskId: "task-1", kind: "review", agent: "pi-workflow.reviewer", baseCommit: manifest.baselineHead, artifactDir: firstDir, controllerAttemptId: "controller-fs" }); writePaneRunState(context, active); active = updatePaneRunState(context, active, { status: "completed", commitSha: manifest.baselineHead });
     let tasks = [issue("task-1", "pi-workflow.reviewer", "closed"), issue("task-2", "pi-workflow.dev")];
     const stub = fixture();
-    const deps = { ...(stub.deps as ControllerDeps), resolveAutopilot: () => auto, readAutopilot: () => readAutopilotState(auto, authority), writeAutopilot: (_c: AutopilotContext, next: AutopilotState) => writeAutopilotState(auto, next, authority), children: () => tasks.map((x) => ({ ...x })), show: (_r: string, id: string) => ({ ...tasks.find((x) => x.id === id)! }), readyTasks: () => tasks.filter((x) => x.status === "open").map((x) => ({ ...x })), dependencyEdges: () => [], resolveLayout: () => layout, readDeliverySnapshot: () => ({ manifest, sha256: manifestSha, text: JSON.stringify(manifest) }), readDeliveryBinding: () => ({ schemaVersion: 1, manifestSha256: manifestSha, repositoryRoot: context.repositoryRoot, epicId: context.epicId, branch: context.branch, worktreePath: context.worktreePath, baselineHead: manifest.baselineHead, createdAt: "now" }), validateDelivery: () => ({ manifest, closedTaskCount: 1, totalTaskCount: 2, prdSha256: manifest.prdSha256, splitSha256: HASH }), inspectRun: () => inspectPaneTaskRun(context), paneStatus: async () => ({ ok: true, data: { state: "open", ownership: "verified", projectRoot: context.worktreePath, binding: { paneId: "p1", projectRoot: context.worktreePath }, runtime: { paneId: "p1", agentStatus: "idle" } } }), git: (_command: string, args: string[], cwd: string) => ({ status: 0, stdout: args[0] === "status" ? "" : `${git(cwd, ...args)}\n`, stderr: "" }) } as ControllerDeps;
+    const deps = { ...(stub.deps as ControllerDeps), resolveAutopilot: () => auto, readAutopilot: () => readAutopilotState(auto, authority), writeAutopilot: (_c: AutopilotContext, next: AutopilotState) => writeAutopilotState(auto, next, authority), children: () => tasks.map((x) => ({ ...x })), show: (_r: string, id: string) => ({ ...tasks.find((x) => x.id === id)! }), readyTasks: () => tasks.filter((x) => x.status === "open").map((x) => ({ ...x })), dependencyEdges: () => [], resolveLayout: () => layout, readDeliverySnapshot: () => ({ manifest, sha256: manifestSha, text: JSON.stringify(manifest) }), readDeliveryBinding: () => ({ schemaVersion: 1, manifestSha256: manifestSha, repositoryRoot: context.repositoryRoot, epicId: context.epicId, branch: context.branch, worktreePath: context.worktreePath, baselineHead: manifest.baselineHead, createdAt: "now" }), validateDelivery: () => ({ manifest, closedTaskCount: 1, totalTaskCount: 2, prdSha256: manifest.prdSha256, splitSha256: HASH }), inspectRun: () => inspectPaneTaskRun(context), paneStatus: async () => paneAuthority(context.worktreePath), git: (_command: string, args: string[], cwd: string) => ({ status: 0, stdout: args[0] === "status" ? "" : `${git(cwd, ...args)}\n`, stderr: "" }) } as ControllerDeps;
     const boundary = await reconcileBeforeRole(context, state, deps); assert.equal(boundary.task?.id, "task-2"); assert.equal(readAutopilotState(auto, authority)!.attempt?.currentTaskId, undefined); assert.equal(readPaneRunState(context)?.taskId, "task-1");
     const selected = nextAutopilotState(readAutopilotState(auto, authority)!, { attempt: { ...readAutopilotState(auto, authority)!.attempt!, currentTaskId: "task-2" } }); writeAutopilotState(auto, selected, authority);
     const secondDir = path.join(context.runsRoot, "dev-2"); fs.mkdirSync(secondDir); let second = createPaneRunState(context, { runId: "dev-2", taskId: "task-2", kind: "dev", agent: "pi-workflow.dev", baseCommit: manifest.baselineHead, artifactDir: secondDir, controllerAttemptId: "controller-fs" }); writePaneRunState(context, second); second = updatePaneRunState(context, second, { status: "completed", commitSha: manifest.baselineHead }); tasks = tasks.map((x) => x.id === "task-2" ? { ...x, assignee: "pi-workflow.reviewer" } : x);
@@ -180,6 +188,22 @@ test("final stage rejects malformed and callback drift without publishing comple
   }
 });
 
+test("final-stage retry reservation persists the counter before the next callback and returns revision proof", async () => {
+  const f = fixture(); f.tasks = f.tasks.map((x) => ({ ...x, status: "closed" })); const observed: Array<[number, number]> = [];
+  f.deps.finalStage = (_auto, _state, input, reserve) => { const next = reserve(input); observed.push([f.state.revision, f.state.attempt!.transientRetryCount]); return { ...next, kind: "awaiting-human", reason: "reserved" }; };
+  try {
+    const result = await runToAttention(".", events, f.deps); assert.equal(result.phase, "awaiting-human"); assert.equal(observed.length, 1); assert.equal(observed[0][1], 1); assert.ok(observed[0][0] > 1);
+    assert.equal(f.state.attempt?.transientRetryCount, 1); assert.equal(f.state.attention?.category, "verification");
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("final-stage retry reservation refuses an exhausted durable counter", async () => {
+  const f = fixture(); f.tasks = f.tasks.map((x) => ({ ...x, status: "closed" })); f.state = { ...running(f), attempt: { ...running(f).attempt!, transientRetryCount: 2 } };
+  f.deps.finalStage = (_auto, _state, input, reserve) => { assert.throws(() => reserve(input), /exhausted/); return { ...input, kind: "awaiting-human", reason: "exhausted" }; };
+  try { const result = await runToAttention(".", events, f.deps); assert.equal(result.phase, "awaiting-human"); assert.equal(f.state.attempt?.transientRetryCount, 2); }
+  finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
 test("pause CAS retry observes an injected stale revision and never converts control into identity drift", async () => {
   const f = fixture(); f.state = running(f); f.active = { paneStatus: "running", statePath: f.context.statePath, runId: "live" }; let first = true; const baseWrite = f.deps.writeAutopilot!;
   f.deps.writeAutopilot = (context, next) => { if (first) { first = false; f.state = nextAutopilotState(f.state, { attempt: { ...f.state.attempt!, devAttempt: 1 } }); throw Object.assign(new Error("stale"), { code: "STALE_REVISION" }); } baseWrite(context, next); };
@@ -246,6 +270,36 @@ test("continue postflight failure records a decision-attempt and does not publis
       : { ok: true, data: { state: "open", ownership: "verified", projectRoot: f.context.worktreePath, binding: { paneId: "p1", projectRoot: f.context.worktreePath }, runtime: { paneId: "p2", agentStatus: "busy" } } };
   };
   try { await assert.rejects(continueAutopilot(".", "approve", f.deps, events), /postflight failed/); assert.equal(f.state.phase, "awaiting-human"); assert.equal(f.state.attention!.evidence.at(-1)?.kind, "decision-attempt"); } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("unit final-stage seam publishes exact complete state without close/merge/push side effects", async () => {
+  const f = fixture(); f.tasks = f.tasks.map((x) => ({ ...x, status: "closed" }));
+  const fingerprint = captureDeliveryRuntimeAuthority(await f.deps.paneStatus!(), f.auto, f.active); const evidence = {} as any;
+  const calls: string[] = []; const originalGit = f.deps.git!;
+  f.deps.git = (command, args, cwd) => { calls.push(`${command} ${args.join(" ")}`); return originalGit(command, args, cwd); };
+  f.deps.finalStage = (_auto, _state, input) => ({ ...input, kind: "complete-awaiting-close", evidence, runtimeFingerprint: fingerprint });
+  f.deps.validateFinalState = () => {};
+  f.deps.validateFinalPublication = async () => {};
+  f.deps.withPaneLifecycleLease = async (_context, fn) => await fn();
+  f.deps.withPaneConfigLease = async (_context, fn) => await fn();
+  try {
+    const result = await runToAttention(".", events, f.deps); assert.equal(result.ok, true, result.summary); assert.equal(result.phase, "complete-awaiting-close");
+    assert.equal(f.state.phase, "complete-awaiting-close"); assert.deepEqual(f.state.finalEvidence, evidence);
+    assert.equal(calls.some((call) => /\b(close|merge|push)\b/.test(call)), false);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+test("final completion CAS race never reports success or leaves a false complete result", async () => {
+  const f = fixture(); f.tasks = f.tasks.map((x) => ({ ...x, status: "closed" })); f.state = running(f);
+  const evidence = {} as any; const fingerprint = captureDeliveryRuntimeAuthority(await f.deps.paneStatus!(), f.auto, f.active);
+  f.deps.finalStage = (_auto, _state, input) => ({ ...input, kind: "complete-awaiting-close", evidence, runtimeFingerprint: fingerprint });
+  f.deps.validateFinalState = () => {};
+  f.deps.validateFinalPublication = async () => {};
+  f.deps.withPaneLifecycleLease = async (_context, fn) => await fn();
+  f.deps.withPaneConfigLease = async (_context, fn) => await fn();
+  const baseWrite = f.deps.writeAutopilot!; let raced = false;
+  f.deps.writeAutopilot = (context, next) => { if (!raced && next.phase === "complete-awaiting-close") { raced = true; f.state = nextAutopilotState(f.state, { attempt: { ...f.state.attempt!, devAttempt: f.state.attempt!.devAttempt + 1 } }); throw Object.assign(new Error("stale final CAS"), { code: "STALE_REVISION" }); } baseWrite(context, next); };
+  try { const result = await runToAttention(".", events, f.deps); assert.equal(result.ok, false); assert.notEqual(result.phase, "complete-awaiting-close"); assert.notEqual(f.state.phase, "complete-awaiting-close"); }
+  finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
 test("final-stage control seam refuses completion and honors the latest cooperative request", async () => {

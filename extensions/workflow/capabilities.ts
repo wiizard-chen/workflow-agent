@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import * as path from "node:path";
 import { loadPinnedPiSubagentsPublicApi, pinnedPiSubagentsRuntimeExtensionPaths } from "./project-pane-api.ts";
 
 const CAPABILITY_REGISTRY_KEY = "pi-subagents.capability-ceiling.v1";
 const PLAN_CEILING_SOURCE = "pi-workflow-plan";
 const SPLITTER_CEILING_SOURCE = "pi-workflow-splitter";
+const FINAL_REVIEWER_CEILING_SOURCE = "pi-workflow-final-reviewer";
 
 export const PLAN_ADVISORY_TOOLS = [
   "read", "grep", "find", "ls",
@@ -11,6 +13,8 @@ export const PLAN_ADVISORY_TOOLS = [
 ] as const;
 export const SPLITTER_TOOLS = ["read", "grep", "find", "ls"] as const;
 export const SPLITTER_AGENTS = ["pi-workflow.splitter"] as const;
+export const FINAL_REVIEWER_TOOLS = ["read", "grep", "find", "ls"] as const;
+export const FINAL_REVIEWER_AGENTS = ["pi-workflow.final-reviewer"] as const;
 
 type Ceiling = {
   version: 1;
@@ -27,6 +31,8 @@ let ceilingHandle: Handle | undefined;
 let ceilingSessionId: string | undefined;
 let splitterCeilingHandle: Handle | undefined;
 let splitterCeilingSessionId: string | undefined;
+let finalReviewerCeilingHandle: Handle | undefined;
+let finalReviewerCeilingSessionId: string | undefined;
 
 function capabilityRegistry(): Registry | undefined {
   const key = Symbol.for(CAPABILITY_REGISTRY_KEY);
@@ -58,6 +64,17 @@ export function clearWorkflowCapabilityCeilings(sessionIdValue?: string): number
   return clearCeilingsBySource(PLAN_CEILING_SOURCE, sessionIdValue);
 }
 
+/** Remove only the dedicated final-reviewer ceiling for one session. */
+export function clearFinalReviewerCapabilityCeiling(sessionIdValue?: string): number {
+  const clearLocalHandle = !sessionIdValue || finalReviewerCeilingSessionId === sessionIdValue;
+  if (clearLocalHandle) {
+    finalReviewerCeilingHandle?.dispose();
+    finalReviewerCeilingHandle = undefined;
+    finalReviewerCeilingSessionId = undefined;
+  }
+  return clearCeilingsBySource(FINAL_REVIEWER_CEILING_SOURCE, sessionIdValue);
+}
+
 /** Remove only the dedicated splitter ceiling for one session (or orphaned copies). */
 export function clearSplitterCapabilityCeiling(sessionIdValue?: string): number {
   const clearLocalHandle = !sessionIdValue || splitterCeilingSessionId === sessionIdValue;
@@ -73,6 +90,12 @@ export function clearSplitterCapabilityCeiling(sessionIdValue?: string): number 
 export function clearOrphanedSplitterCapabilityCeilings(sessionIdValue?: string): number {
   if (sessionIdValue && splitterCeilingSessionId === sessionIdValue && splitterCeilingHandle) return 0;
   return clearCeilingsBySource(SPLITTER_CEILING_SOURCE, sessionIdValue);
+}
+
+/** Clear orphaned final-reviewer tokens without touching a live module-local lease. */
+export function clearOrphanedFinalReviewerCapabilityCeilings(sessionIdValue?: string): number {
+  if (sessionIdValue && finalReviewerCeilingSessionId === sessionIdValue && finalReviewerCeilingHandle) return 0;
+  return clearCeilingsBySource(FINAL_REVIEWER_CEILING_SOURCE, sessionIdValue);
 }
 
 function sessionId(ctx: any): string | undefined {
@@ -124,6 +147,7 @@ export function syncSubagentCapabilityCeiling(ctx: any, mode: "plan" | "build" |
     ceilingSessionId = undefined;
     clearWorkflowCapabilityCeilings();
     clearSplitterCapabilityCeiling();
+    clearFinalReviewerCapabilityCeiling();
     return;
   }
   if (!currentSessionId) throw new Error("无法建立 PLAN subagent capability ceiling:缺少 sessionId");
@@ -150,6 +174,21 @@ export function registerSplitterCapabilityCeiling(ctx: any): void {
     denyExtensions: true,
   });
   splitterCeilingSessionId = currentSessionId;
+}
+
+export function registerFinalReviewerCapabilityCeiling(ctx: any): void {
+  const currentSessionId = sessionId(ctx);
+  if (!currentSessionId) throw new Error("无法建立 final-reviewer capability ceiling:缺少 sessionId");
+  finalReviewerCeilingHandle?.dispose();
+  finalReviewerCeilingHandle = undefined;
+  finalReviewerCeilingSessionId = undefined;
+  clearCeilingsBySource(FINAL_REVIEWER_CEILING_SOURCE, currentSessionId);
+  finalReviewerCeilingHandle = registerCeiling(currentSessionId, FINAL_REVIEWER_CEILING_SOURCE, {
+    allowedTools: FINAL_REVIEWER_TOOLS,
+    allowedAgents: FINAL_REVIEWER_AGENTS,
+    denyExtensions: true,
+  });
+  finalReviewerCeilingSessionId = currentSessionId;
 }
 
 async function importPiSubagentsApi(name: "capability-ceiling" | "preflight"): Promise<any> {
@@ -311,6 +350,116 @@ export async function validateSplitterBasePreflight(
     return { ok: false, error: "splitter base launchContractDigest missing" };
   }
   return { ok: true, baseLaunchContractDigest: contract.launchContractDigest };
+}
+
+export interface FinalReviewerBaseProjection {
+  runId: string;
+  agent: { source: string; filePath: string };
+  context: string;
+  model: string;
+  thinking: string;
+  roots: { cwd: string; outputPath: null };
+  effectiveTools: string[];
+  internalTools: string[];
+  configuredExtensions: string[];
+  runtimeExtensions: string[];
+  toolExtensionPaths: string[];
+  effectiveMcpTools: string[];
+  disableAmbientExtensions: boolean;
+  capabilityAudit: { effectiveTools: string[]; extensionsDenied: boolean };
+  capabilityCeiling: { allowedTools: string[]; allowedAgents: string[]; denyExtensions: boolean; sources: string[] };
+  outputSchema: unknown;
+}
+export type FinalReviewerBasePreflightResult =
+  | { ok: true; baseLaunchContractDigest: string; basePreflightProjection: FinalReviewerBaseProjection; basePreflightProjectionDigest: string }
+  | { ok: false; error: string };
+export type FinalReviewerPreflightApis = SplitterPreflightApis;
+
+function canonicalProjectionJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalProjectionJson).join(",")}]`;
+  if (value && typeof value === "object") return `{${Object.keys(value as Record<string, unknown>).sort().map((key) => `${JSON.stringify(key)}:${canonicalProjectionJson((value as Record<string, unknown>)[key])}`).join(",")}}`;
+  return JSON.stringify(value);
+}
+export function finalReviewerBaseProjectionDigest(value: FinalReviewerBaseProjection): string {
+  return createHash("sha256").update(canonicalProjectionJson(value)).digest("hex");
+}
+
+export async function validateFinalReviewerBasePreflight(
+  input: any,
+  ctx: any,
+  expected: SplitterLaunchExpectation,
+  apis?: FinalReviewerPreflightApis,
+): Promise<FinalReviewerBasePreflightResult> {
+  const currentSessionId = sessionId(ctx);
+  if (!currentSessionId) return { ok: false, error: "无法验证 final-reviewer base launch contract:缺少 sessionId" };
+  const { resolveCurrentSubagentCapabilityCeiling, resolveSubagentLaunchContract } = apis ?? await splitterPreflightApis();
+  const capabilityCeiling = resolveCurrentSubagentCapabilityCeiling(currentSessionId);
+  if (JSON.stringify(capabilityCeiling?.allowedTools) !== JSON.stringify([...FINAL_REVIEWER_TOOLS].sort())
+    || JSON.stringify(capabilityCeiling?.allowedAgents) !== JSON.stringify([...FINAL_REVIEWER_AGENTS])
+    || capabilityCeiling?.denyExtensions !== true
+    || !capabilityCeiling?.sources?.includes(FINAL_REVIEWER_CEILING_SOURCE)) {
+    return { ok: false, error: "final-reviewer dedicated capability ceiling 未生效" };
+  }
+  const keys = Object.keys(input ?? {}).sort();
+  const allowed = ["agent", "artifacts", "context", "cwd", "model", "nodeId", "ownerRunId", "requestId", "result", "task", "thinking", "timeoutMs"].sort();
+  const schema = input?.result?.kind === "structured" && input.result.schema && typeof input.result.schema === "object" && !Array.isArray(input.result.schema) ? input.result.schema : undefined;
+  if (JSON.stringify(keys) !== JSON.stringify(allowed) || input?.agent !== "pi-workflow.final-reviewer" || input?.context !== "fresh"
+    || path.resolve(String(input?.cwd || "")) !== path.resolve(expected.cwd) || input?.model !== expected.model || input?.thinking !== expected.effort
+    || input?.artifacts !== false || !schema || typeof input?.task !== "string" || !input.task || typeof input?.requestId !== "string" || !input.requestId
+    || typeof input?.ownerRunId !== "string" || !input.ownerRunId || typeof input?.nodeId !== "string" || !input.nodeId
+    || !Number.isFinite(input?.timeoutMs) || input.timeoutMs <= 0) return { ok: false, error: "final-reviewer actual DelegationRequest envelope drift" };
+  const result = await resolveSubagentLaunchContract({ agent: input.agent, cwd: input.cwd, task: input.task, context: input.context, output: false,
+    outputSchema: schema, model: input.model, thinking: input.thinking, artifacts: input.artifacts, runId: input.requestId, capabilityCeiling });
+  if (!result.ok) return { ok: false, error: `final-reviewer base preflight 失败:${result.message}` };
+  const contract = result.contract;
+  if (contract.agent.source !== "project" || path.resolve(contract.agent.filePath) !== path.resolve(expected.agentFile)) return { ok: false, error: `final-reviewer agent source drift:${contract.agent.source} (${contract.agent.filePath})` };
+  const effectiveModel = contract.model === `${expected.model}:${expected.effort}` ? expected.model : contract.model;
+  if (contract.runId !== input.requestId || contract.context !== "fresh" || effectiveModel !== expected.model || contract.thinking !== expected.effort
+    || path.resolve(contract.roots.cwd) !== path.resolve(expected.cwd) || contract.roots.outputPath !== undefined) return { ok: false, error: "final-reviewer resolved model/effort/context/cwd/output=false drift" };
+  const effective = contract.tools.effectiveAllowlist.filter((tool: string) => tool !== "structured_output").sort();
+  const internal = contract.tools.internalTools ?? [];
+  const auditTools = (contract.tools.capabilityAudit?.effectiveTools ?? []).filter((tool: string) => tool !== "structured_output").sort();
+  const forbidden = [...contract.tools.effectiveAllowlist, ...internal].filter((tool: string) => ["intercom", "contact_supervisor", "subagent", "bash", "write", "edit"].includes(tool));
+  if (JSON.stringify(effective) !== JSON.stringify([...FINAL_REVIEWER_TOOLS].sort()) || JSON.stringify(auditTools) !== JSON.stringify([...FINAL_REVIEWER_TOOLS].sort())
+    || JSON.stringify(internal) !== JSON.stringify(["structured_output"]) || forbidden.length > 0) return { ok: false, error: `final-reviewer effective capability drift:${[...contract.tools.effectiveAllowlist, ...internal].join(",")}` };
+  const trusted = (expected.trustedRuntimeExtensions ?? pinnedPiSubagentsRuntimeExtensionPaths(expected.cwd)).map((file) => path.resolve(file)).sort();
+  const actual = (contract.tools.runtimeExtensions ?? []).map((file: string) => path.resolve(file)).sort();
+  if (trusted.length !== 1 || !contract.tools.disableAmbientExtensions || contract.tools.capabilityAudit?.extensionsDenied !== true
+    || JSON.stringify(actual) !== JSON.stringify(trusted) || contract.tools.configuredExtensions.length > 0 || contract.tools.toolExtensionPaths.length > 0
+    || contract.tools.effectiveMcpTools.length > 0) return { ok: false, error: "final-reviewer pinned runtime extension/MCP capability drift" };
+  if (typeof contract.launchContractDigest !== "string" || !/^[0-9a-f]{64}$/.test(contract.launchContractDigest)) return { ok: false, error: "final-reviewer base launchContractDigest missing" };
+  const projection: FinalReviewerBaseProjection = {
+    runId: contract.runId,
+    agent: { source: contract.agent.source, filePath: path.resolve(contract.agent.filePath) },
+    context: contract.context,
+    model: effectiveModel,
+    thinking: contract.thinking,
+    roots: { cwd: path.resolve(contract.roots.cwd), outputPath: null },
+    effectiveTools: [...contract.tools.effectiveAllowlist].sort(), internalTools: [...internal],
+    configuredExtensions: [...contract.tools.configuredExtensions], runtimeExtensions: [...actual].map((file) => path.resolve(file)),
+    toolExtensionPaths: [...contract.tools.toolExtensionPaths], effectiveMcpTools: [...contract.tools.effectiveMcpTools],
+    disableAmbientExtensions: contract.tools.disableAmbientExtensions === true,
+    capabilityAudit: { effectiveTools: [...(contract.tools.capabilityAudit?.effectiveTools ?? [])].sort(), extensionsDenied: contract.tools.capabilityAudit?.extensionsDenied === true },
+    capabilityCeiling: { allowedTools: [...capabilityCeiling.allowedTools], allowedAgents: [...capabilityCeiling.allowedAgents], denyExtensions: capabilityCeiling.denyExtensions === true, sources: [...capabilityCeiling.sources].sort() },
+    outputSchema: schema,
+  };
+  return { ok: true, baseLaunchContractDigest: contract.launchContractDigest, basePreflightProjection: projection, basePreflightProjectionDigest: finalReviewerBaseProjectionDigest(projection) };
+}
+
+export async function validatePersistedFinalReviewerPublicPreflight(
+  input: any,
+  expected: SplitterLaunchExpectation,
+  persisted: FinalReviewerBaseProjection,
+  apis?: FinalReviewerPreflightApis,
+): Promise<FinalReviewerBasePreflightResult> {
+  const session = "persisted-final-review-public-recompute";
+  const result = await validateFinalReviewerBasePreflight(input, { sessionManager: { getSessionId: () => session } }, expected, apis ?? {
+    ...(await splitterPreflightApis()),
+    resolveCurrentSubagentCapabilityCeiling: () => persisted.capabilityCeiling,
+  });
+  if (!result.ok) return result;
+  if (canonicalProjectionJson(result.basePreflightProjection) !== canonicalProjectionJson(persisted)) return { ok: false, error: "persisted final-review public projection differs from fresh pinned resolver" };
+  return result;
 }
 
 /** Compatibility alias for task-01 callers; result semantics are explicitly base-only. */

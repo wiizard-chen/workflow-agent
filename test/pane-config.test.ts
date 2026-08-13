@@ -20,7 +20,8 @@ function fixture() {
   git(repo, "config", "user.name", "WF Test");
   git(repo, "config", "user.email", "wf@example.invalid");
   fs.writeFileSync(path.join(repo, "file.txt"), "base\n");
-  git(repo, "add", "file.txt");
+  fs.writeFileSync(path.join(repo, "gate.test.js"), "const test=require('node:test');test('gate',()=>{});\n");
+  git(repo, "add", "file.txt", "gate.test.js");
   git(repo, "commit", "-m", "base");
   const worktree = ensureEpicWorktree(repo, "epic-config");
   return { root, repo, worktree: worktree.worktreePath, context: resolveCurrentEpicPane(worktree.worktreePath) };
@@ -30,9 +31,19 @@ test("writes and reads a safe external pane verify command", () => {
   const f = fixture();
   try {
     assert.equal(readPaneVerifyCommand(f.context), undefined);
-    assert.equal(writePaneVerifyCommand(f.context, "npm test && npm run typecheck"), "npm test && npm run typecheck");
-    assert.equal(readPaneVerifyCommand(f.context), "npm test && npm run typecheck");
+    assert.equal(writePaneVerifyCommand(f.context, "node --test gate.test.js"), "node --test gate.test.js");
+    assert.equal(readPaneVerifyCommand(f.context), "node --test gate.test.js");
     assert.equal(f.context.runtimeRoot.startsWith(`${f.worktree}${path.sep}`), false);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("saved pane verify command remains valid as implementation commits advance", () => {
+  const f = fixture();
+  try {
+    writePaneVerifyCommand(f.context, "node --test gate.test.js");
+    fs.writeFileSync(path.join(f.worktree, "later.txt"), "later implementation\n");
+    git(f.worktree, "add", "later.txt"); git(f.worktree, "commit", "-m", "advance implementation");
+    assert.equal(readPaneVerifyCommand(f.context), "node --test gate.test.js");
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
@@ -43,7 +54,7 @@ test("rejects destructive commands and symlinked config artifacts", () => {
     fs.mkdirSync(f.context.runtimeRoot, { recursive: true });
     const heldLock = path.join(f.context.runtimeRoot, "config.lock");
     fs.writeFileSync(heldLock, "other writer\n");
-    assert.throws(() => writePaneVerifyCommand(f.context, "npm test"), /EEXIST/);
+    assert.throws(() => writePaneVerifyCommand(f.context, "node --test gate.test.js"), /EEXIST/);
     assert.equal(fs.readFileSync(heldLock, "utf8"), "other writer\n");
     fs.rmSync(heldLock);
     const target = path.join(f.worktree, "redirected.json");
@@ -58,9 +69,9 @@ test("/wf verify saves in owned pane root and reports current value", () => {
   try {
     const notifications: Array<{ message: string; level: string }> = [];
     const ctx = { cwd: f.worktree, ui: { notify: (message: string, level: string) => notifications.push({ message, level }) } } as any;
-    assert.equal(cmdPaneVerify(ctx, "npm test"), "npm test");
-    assert.equal(cmdPaneVerify(ctx, ""), "npm test");
-    assert.match(notifications[0].message, /saved:npm test/);
-    assert.match(notifications[1].message, /pane verify command:npm test/);
+    assert.equal(cmdPaneVerify(ctx, "node --test gate.test.js"), "node --test gate.test.js");
+    assert.equal(cmdPaneVerify(ctx, ""), "node --test gate.test.js");
+    assert.match(notifications[0].message, /saved:node --test gate.test.js/);
+    assert.match(notifications[1].message, /pane verify command:node --test gate.test.js/);
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });

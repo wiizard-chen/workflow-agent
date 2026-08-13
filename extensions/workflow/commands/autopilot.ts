@@ -21,7 +21,7 @@ function notify(ctx: ExtensionCommandContext, result: ControllerResult, deps: Pa
 }
 
 export async function cmdWfGo(ctx: ExtensionCommandContext, events: EventBusLike, deps: Partial<ControllerDeps> = {}): Promise<ControllerResult> {
-  try { return notify(ctx, await runToAttention(ctx.cwd, events, deps), deps); }
+  try { return notify(ctx, await runToAttention(ctx.cwd, events, { capabilityContext: () => ctx, ...deps }), deps); }
   catch (error) {
     const current = safeControllerContext(ctx.cwd, deps);
     const result = { ok: false, phase: current?.state?.phase, epicId: current?.context.epicId, taskId: current?.state?.attempt?.currentTaskId, summary: `✗ /wf go: ${(error as Error).message}; requested command is illegal or another controller holds the lease`, error: (error as Error).message } as ControllerResult;
@@ -39,6 +39,6 @@ export async function cmdWfStop(ctx: ExtensionCommandContext, reason: string, de
 export async function cmdWfContinue(ctx: ExtensionCommandContext, decision: string, deps: Partial<ControllerDeps> = {}, events?: EventBusLike): Promise<ControllerResult> {
   try {
     if (!decision.trim()) throw new Error("/wf continue <decision> requires a nonempty decision");
-    return notify(ctx, await continueAutopilot(ctx.cwd, decision, deps, events), deps);
+    return notify(ctx, await continueAutopilot(ctx.cwd, decision, { capabilityContext: () => ctx, ...deps }, events), deps);
   } catch (error) { const result = { ok: false, summary: `✗ /wf continue: ${(error as Error).message}; requested command is illegal or unsafe for the authoritative phase`, error: (error as Error).message } as ControllerResult; return notify(ctx, result, deps); }
 }

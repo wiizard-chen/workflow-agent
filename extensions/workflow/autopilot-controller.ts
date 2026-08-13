@@ -1,3 +1,4 @@
+import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -5,7 +6,7 @@ import * as path from "node:path";
 import * as bd from "../bd.ts";
 import {
   freshResumedAutopilotAttempt, nextAutopilotState, readAutopilotState, resolveAutopilotContext,
-  validateAutopilotState, writeAutopilotState, withAutopilotControllerLease, type AutopilotAttentionCategory, type AutopilotContext,
+  validateAutopilotState, validateFinalEvidenceForPublication, writeAutopilotState, withAutopilotControllerLease, type AutopilotAttentionCategory, type AutopilotContext,
   type AutopilotEvidenceRef, type AutopilotState,
 } from "./autopilot-state.ts";
 import { readDeliveryManifestSnapshot, readDeliveryBinding, validateDeliveryBinding, DELIVERY_BINDING_FILE, type DeliveryBindingReceipt } from "./delivery.ts";
@@ -13,11 +14,14 @@ import {
   inspectPaneTaskRun, loadPriorReviewEvidence, runPaneDevTask, runPaneReviewTask, type EventBusLike, type PaneDevTaskResult,
   type PaneReviewTaskResult, type PaneTaskDeps, type PaneRunInspection,
 } from "./pane-task-primitives.ts";
-import { resolveCurrentEpicPane, type PaneExecutionContext, type PaneRunStatus } from "./pane-execution.ts";
+import { readPaneVerifyConfigSnapshot, withPaneConfigLease } from "./pane-config.ts";
+import { resolveCurrentEpicPane, withPaneLifecycleLease, type PaneExecutionContext, type PaneRunStatus } from "./pane-execution.ts";
 import { resolveEpicWorktreeLayout } from "./epic-worktrees.ts";
 import { CONFIG } from "./runtime.ts";
 import { decideReviewRepair } from "./review-evidence.ts";
 import { readStableNoFollow, writeExclusiveJsonNoFollow } from "./safe-artifacts.ts";
+import { runDeliveryFinalVerification, type DeliveryFinalVerificationDeps } from "./delivery-verification.ts";
+import { captureDeliveryRuntimeAuthority } from "./delivery-authority.ts";
 
 const DEV = "pi-workflow.dev";
 const REVIEW = "pi-workflow.reviewer";
@@ -44,17 +48,26 @@ export interface ControllerDeps {
   runDev(input: Parameters<typeof runPaneDevTask>[0], deps?: Partial<PaneTaskDeps>): Promise<PaneDevTaskResult>;
   runReview(input: Parameters<typeof runPaneReviewTask>[0], deps?: Partial<PaneTaskDeps>): Promise<PaneReviewTaskResult>;
   priorReview(context: PaneExecutionContext, taskId: string): ReturnType<typeof loadPriorReviewEvidence>;
-  finalStage?(context: AutopilotContext, state: AutopilotState, input: FinalStageInput): Promise<FinalStageResult> | FinalStageResult;
+  capabilityContext(): ExtensionCommandContext;
+  deliveryFinalDeps?: Partial<DeliveryFinalVerificationDeps>;
+  finalStage?(context: AutopilotContext, state: AutopilotState, input: FinalStageInput, reserveTransientRetry: (input: FinalStageInput) => FinalStageInput): Promise<FinalStageResult> | FinalStageResult;
+  validateFinalPublication(state: AutopilotState, context: AutopilotContext, deps: { paneStatus(): Promise<unknown>; inspectRun(): any; validateReviewerPreflight?: Parameters<typeof validateFinalEvidenceForPublication>[2]["validateReviewerPreflight"] }): Promise<void>;
+  validateFinalState(state: AutopilotState, context: AutopilotContext): void;
   id(): string;
   now(): string;
   comment(repo: string, id: string, text: string): void;
   latestComment(repo: string, id: string): string;
   withControllerLease<T>(context: AutopilotContext, fn: () => Promise<T>): Promise<T>;
+  withPaneLifecycleLease<T>(context: PaneExecutionContext, fn: () => Promise<T> | T): Promise<T>;
+  withPaneConfigLease<T>(context: PaneExecutionContext, fn: () => Promise<T> | T): Promise<T>;
 }
 
 export interface FinalStageInput {
   schemaVersion: 1;
+  initialStateRevision: number;
   stateRevision: number;
+  initialTransientRetryCount: number;
+  transientRetryCount: number;
   controllerAttemptId: string;
   epicId: string;
   deliveryManifestSha256: string;
@@ -68,6 +81,8 @@ export interface FinalStageResult extends FinalStageInput {
   kind: "awaiting-human" | "complete-awaiting-close";
   reason?: string;
   evidence?: AutopilotState["finalEvidence"];
+  failureEvidence?: AutopilotEvidenceRef[];
+  runtimeFingerprint?: { pane: Record<string, unknown>; active: Record<string, unknown>; digest: string };
 }
 
 export interface ControllerResult {
@@ -115,7 +130,9 @@ interface AttentionReceiptV1 {
 function finalStageInput(state: AutopilotState, mainHead: string, worktreeHead: string): FinalStageInput {
   if (!state.attempt || !state.deliveryManifestSha256 || !state.deliveryBindingSha256) throw new Error("final stage input lacks authoritative identity");
   return {
-    schemaVersion: 1, stateRevision: state.revision, controllerAttemptId: state.attempt.runToAttentionId,
+    schemaVersion: 1, initialStateRevision: state.revision, stateRevision: state.revision,
+    initialTransientRetryCount: state.attempt.transientRetryCount, transientRetryCount: state.attempt.transientRetryCount,
+    controllerAttemptId: state.attempt.runToAttentionId,
     epicId: state.epicId, deliveryManifestSha256: state.deliveryManifestSha256,
     deliveryBindingSha256: state.deliveryBindingSha256, prdSha256: state.prdSha256, mainHead, worktreeHead,
   };
@@ -123,11 +140,23 @@ function finalStageInput(state: AutopilotState, mainHead: string, worktreeHead: 
 function validFinalStageResult(value: unknown, expected: FinalStageInput): value is FinalStageResult {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const result = value as Record<string, unknown>;
-  const allowed = new Set([...Object.keys(expected), "kind", "reason", "evidence"]);
+  const allowed = new Set([...Object.keys(expected), "kind", "reason", "evidence", "failureEvidence", "runtimeFingerprint"]);
   if (Object.keys(result).some((key) => !allowed.has(key)) || !["awaiting-human", "complete-awaiting-close"].includes(String(result.kind))) return false;
-  for (const [key, expectedValue] of Object.entries(expected)) if (result[key] !== expectedValue) return false;
+  const immutable = ["schemaVersion", "initialStateRevision", "initialTransientRetryCount", "controllerAttemptId", "epicId", "deliveryManifestSha256", "deliveryBindingSha256", "prdSha256", "mainHead", "worktreeHead"];
+  for (const key of immutable) if (result[key] !== (expected as any)[key]) return false;
+  if (!Number.isInteger(result.stateRevision) || !Number.isInteger(result.transientRetryCount)
+    || Number(result.stateRevision) < expected.stateRevision || Number(result.transientRetryCount) < expected.transientRetryCount
+    || Number(result.transientRetryCount) > 2
+    || Number(result.stateRevision) - expected.stateRevision !== Number(result.transientRetryCount) - expected.transientRetryCount) return false;
   if (result.reason !== undefined && (typeof result.reason !== "string" || !result.reason)) return false;
-  if (result.kind === "complete-awaiting-close" && !result.evidence) return false;
+  if (result.failureEvidence !== undefined && (!Array.isArray(result.failureEvidence) || result.failureEvidence.some((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return true;
+    const ref = item as Record<string, unknown>;
+    return typeof ref.kind !== "string" || !ref.kind || (ref.path !== undefined && (typeof ref.path !== "string" || !path.isAbsolute(ref.path)))
+      || (ref.sha256 !== undefined && (typeof ref.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(ref.sha256)))
+      || (ref.runId !== undefined && (typeof ref.runId !== "string" || !ref.runId));
+  }))) return false;
+  if (result.kind === "complete-awaiting-close" && (!result.evidence || !result.runtimeFingerprint)) return false;
   return true;
 }
 
@@ -154,15 +183,16 @@ function defaultDeps(): ControllerDeps {
     runDev: (input, deps) => runPaneDevTask(input, deps),
     runReview: (input, deps) => runPaneReviewTask(input, deps),
     priorReview: (context, taskId) => loadPriorReviewEvidence(context, taskId),
+    capabilityContext: () => ({ sessionManager: { getSessionId: () => process.env.PI_SUBAGENT_PARENT_SESSION } } as unknown as ExtensionCommandContext),
+    validateFinalPublication: (state, context, publicationDeps) => validateFinalEvidenceForPublication(state, context, publicationDeps),
+    validateFinalState: (state, context) => { validateAutopilotState(state, context); },
     id: () => randomUUID(),
     now: () => new Date().toISOString(),
     comment: (repo, id, text) => bd.comment(repo, id, text),
     latestComment: (repo, id) => bd.latestComment(repo, id),
     withControllerLease: (context, fn) => withAutopilotControllerLease({ ...context, lockPath: path.join(context.runtimeRoot, "controller-run.lock") }, fn),
-    finalStage: (_context, _state, input) => ({
-      ...input, kind: "awaiting-human",
-      reason: "all delivery tasks are closed; E41.5 final reviewer seam requires explicit final evidence",
-    }),
+    withPaneLifecycleLease: (context, fn) => withPaneLifecycleLease(context, fn),
+    withPaneConfigLease: (context, fn) => Promise.resolve(withPaneConfigLease(context, fn)),
   };
 }
 function depsWith(overrides: Partial<ControllerDeps>): ControllerDeps { return { ...defaultDeps(), ...overrides }; }
@@ -281,6 +311,10 @@ function writeAttention(
 }
 function attentionControllerResult(context: AutopilotContext, state: AutopilotState, reason: string): ControllerResult {
   return { ok: false, phase: state.phase, epicId: context.epicId, taskId: state.attempt?.currentTaskId, summary: `awaiting-human:${reason}`, error: reason };
+}
+
+function normalizedFinalFingerprint(status: any, active: PaneRunInspection, context: PaneExecutionContext): { pane: Record<string, unknown>; active: Record<string, unknown>; digest: string } {
+  return captureDeliveryRuntimeAuthority(status, context as AutopilotContext, active) as unknown as { pane: Record<string, unknown>; active: Record<string, unknown>; digest: string };
 }
 
 function assertOwnedPane(status: any, context: PaneExecutionContext): void {
@@ -498,7 +532,19 @@ async function runSerialLoop(context: PaneExecutionContext, events: EventBusLike
       const mainBefore = deps.git("git", ["rev-parse", "HEAD"], context.repositoryRoot).stdout.trim();
       const worktreeBefore = deps.git("git", ["rev-parse", "HEAD"], context.worktreePath).stdout.trim();
       const input = finalStageInput(authority.state, mainBefore, worktreeBefore);
-      const final = await (deps.finalStage ?? defaultDeps().finalStage!)(auto, authority.state, input);
+      const initialFinalFingerprint = normalizedFinalFingerprint(await deps.paneStatus(context), authority.active, context);
+      const reserveTransientRetry = (previous: FinalStageInput): FinalStageInput => {
+        const reserved = mutateLatest(auto, deps, (latest) => {
+          if (latest.revision !== previous.stateRevision || latest.phase !== "running" || latest.control?.request || !latest.attempt
+            || latest.attempt.runToAttentionId !== previous.controllerAttemptId || latest.attempt.transientRetryCount !== previous.transientRetryCount
+            || latest.attempt.transientRetryCount >= 2) throw new Error("final reviewer durable retry reservation lost authority or exhausted");
+          return nextAutopilotState(latest, { attempt: { ...latest.attempt, transientRetryCount: latest.attempt.transientRetryCount + 1 } }, deps.now());
+        });
+        return { ...previous, stateRevision: reserved.revision, transientRetryCount: reserved.attempt!.transientRetryCount };
+      };
+      const final = await (deps.finalStage
+        ? deps.finalStage(auto, authority.state, input, reserveTransientRetry)
+        : runDeliveryFinalVerification(auto, authority.state, input, events, { ...deps.deliveryFinalDeps, capabilityContext: deps.capabilityContext, reserveTransientRetry }));
       if (!validFinalStageResult(final, input)) {
         const attention = writeAttention(auto, "verification", "E41.5 final stage returned malformed or identity-unbound evidence", deps, { extra: { role: "final", authority: input } });
         return attentionControllerResult(auto, attention, attention.attention!.reason);
@@ -512,27 +558,53 @@ async function runSerialLoop(context: PaneExecutionContext, events: EventBusLike
       const latest = deps.readAutopilot(auto)!;
       const mainAfter = deps.git("git", ["rev-parse", "HEAD"], context.repositoryRoot).stdout.trim();
       const worktreeAfter = deps.git("git", ["rev-parse", "HEAD"], context.worktreePath).stdout.trim();
-      if (!allClosed(post.children) || post.task || post.active.paneStatus !== authority.active.paneStatus
-        || latest.revision !== input.stateRevision || latest.phase !== "running" || latest.control?.request
-        || latest.attempt?.runToAttentionId !== input.controllerAttemptId || mainAfter !== input.mainHead || worktreeAfter !== input.worktreeHead) {
-        if (latest.control?.request) continue;
+      const postFinalFingerprint = normalizedFinalFingerprint(await deps.paneStatus(context), post.active, context);
+      if (!allClosed(post.children) || post.task || canonicalJson(postFinalFingerprint) !== canonicalJson(initialFinalFingerprint)
+        || (final.runtimeFingerprint !== undefined && canonicalJson(final.runtimeFingerprint) !== canonicalJson(initialFinalFingerprint))
+        || latest.revision !== final.stateRevision || latest.phase !== "running" || latest.control?.request
+        || latest.attempt?.runToAttentionId !== final.controllerAttemptId || latest.attempt?.transientRetryCount !== final.transientRetryCount
+        || mainAfter !== input.mainHead || worktreeAfter !== input.worktreeHead) {
         const attention = writeAttention(auto, "identity-drift", "E41.5 authority drifted during final verification", deps, { extra: { role: "final", authority: { input, mainAfter, worktreeAfter, stateRevision: latest.revision } } });
         return attentionControllerResult(auto, attention, attention.attention!.reason);
       }
-      if (final.kind === "complete-awaiting-close" && final.evidence) {
-        try { validateAutopilotState(nextAutopilotState(latest, { phase: "complete-awaiting-close", finalEvidence: final.evidence }, deps.now()), auto); }
-        catch (error) {
-          const attention = writeAttention(auto, "verification", `E41.5 final evidence invalid:${errorText(error)}`, deps, { extra: { role: "final", authority: input } });
-          return attentionControllerResult(auto, attention, attention.attention!.reason);
-        }
-        const complete = mutateLatest(auto, deps, (current) => {
-          if (current.revision !== input.stateRevision || current.phase !== "running" || current.control?.request || current.attempt?.runToAttentionId !== input.controllerAttemptId) return undefined;
-          return nextAutopilotState(current, { phase: "complete-awaiting-close", finalEvidence: final.evidence }, deps.now());
-        });
-        if (complete.control?.request) continue;
-        return { ok: true, phase: complete.phase, epicId: context.epicId, summary: "all tasks closed; final evidence recorded" };
+      if (final.kind === "complete-awaiting-close" && final.evidence && final.runtimeFingerprint) {
+        return deps.withPaneLifecycleLease(context, () => deps.withPaneConfigLease(context, async () => {
+          try {
+            const candidate = nextAutopilotState(deps.readAutopilot(auto)!, { phase: "complete-awaiting-close", finalEvidence: final.evidence }, deps.now());
+            if (candidate.revision !== final.stateRevision + 1 || candidate.attempt?.runToAttentionId !== final.controllerAttemptId
+              || candidate.attempt?.transientRetryCount !== final.transientRetryCount) throw new Error("final publication candidate lost state authority");
+            deps.validateFinalState(candidate, auto);
+            await deps.validateFinalPublication(candidate, auto, {
+              paneStatus: () => deps.paneStatus(context), inspectRun: () => deps.inspectRun(context),
+              ...(deps.deliveryFinalDeps?.validatePreflight ? { validateReviewerPreflight: deps.deliveryFinalDeps.validatePreflight } : {}),
+            });
+            if (final.evidence!.verify?.path) {
+              const config = readPaneVerifyConfigSnapshot(context);
+              const verifyReceipt = JSON.parse(fs.readFileSync(final.evidence!.verify.path, "utf8"));
+              if (!config || config.sha256 !== verifyReceipt.configSha256 || config.verifyCommandDigest !== verifyReceipt.verifyCommandDigest) throw new Error("final publication config authority drifted");
+            }
+          } catch (error) {
+            const attention = writeAttention(auto, "verification", `E41.5 final evidence invalid:${errorText(error)}`, deps, { extra: { role: "final", authority: input } });
+            return attentionControllerResult(auto, attention, attention.attention!.reason);
+          }
+          const publicationFingerprint = normalizedFinalFingerprint(await deps.paneStatus(context), deps.inspectRun(context), context);
+          if (canonicalJson(publicationFingerprint) !== canonicalJson(final.runtimeFingerprint)) {
+            const attention = writeAttention(auto, "identity-drift", "E41.5 async publication authority/config drifted", deps, { extra: { role: "final", authority: input } });
+            return attentionControllerResult(auto, attention, attention.attention!.reason);
+          }
+          const complete = mutateLatest(auto, deps, (current) => {
+            if (current.revision !== final.stateRevision || current.phase !== "running" || current.control?.request || current.attempt?.runToAttentionId !== final.controllerAttemptId
+              || current.attempt?.transientRetryCount !== final.transientRetryCount) throw new Error("final completion CAS lost authority");
+            return nextAutopilotState(current, { phase: "complete-awaiting-close", finalEvidence: final.evidence }, deps.now());
+          });
+          if (complete.phase !== "complete-awaiting-close" || complete.revision !== final.stateRevision + 1 || canonicalJson(complete.finalEvidence) !== canonicalJson(final.evidence)) {
+            throw new Error("final completion publication did not persist exact evidence/revision");
+          }
+          if (complete.control?.request) return runSerialLoop(context, events, deps);
+          return { ok: true, phase: complete.phase, epicId: context.epicId, summary: "all tasks closed; final evidence recorded" };
+        }));
       }
-      const attention = writeAttention(auto, "verification", final.reason ?? "E41.5 final stage requires human evidence", deps, { extra: { role: "final" } });
+      const attention = writeAttention(auto, "verification", final.reason ?? "E41.5 final stage requires human evidence", deps, { extra: { role: "final", artifacts: final.failureEvidence ?? {} } });
       return attentionControllerResult(auto, attention, attention.attention!.reason);
     }
     if (!authority.task) {

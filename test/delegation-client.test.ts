@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { delegateForeground, DelegationClientError, type DelegationRequest } from "../extensions/workflow/delegation-client.ts";
-import { PINNED_PI_SUBAGENTS_COMMIT, loadDelegationApi, type DelegationPublicApi } from "../extensions/workflow/project-pane-api.ts";
+import { loadDelegationApi, type DelegationPublicApi } from "../extensions/workflow/project-pane-api.ts";
 
 const api: DelegationPublicApi = {
   SUBAGENT_DELEGATION_REQUEST_EVENT: "request",
@@ -41,30 +39,16 @@ function request(): DelegationRequest {
 const same = { requestId: "request-1", ownerRunId: "owner-1", nodeId: "node-1" };
 
 test("exact public loader validates the pinned delegation event contract", async () => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wf-delegation-loader-")));
-  try {
-    fs.mkdirSync(path.join(root, "src", "api"), { recursive: true });
-    fs.writeFileSync(path.join(root, "src", "api", "delegation.ts"), "// fixture\n");
-    const loaded = await loadDelegationApi({
-      sourceProjectRoot: root,
-      explicitRoot: root,
-      agentHome: path.join(root, "unused-agent"),
-      resolveHead: () => PINNED_PI_SUBAGENTS_COMMIT,
-      importer: async () => ({
-        SUBAGENT_DELEGATION_REQUEST_EVENT: "prompt-template:subagent:request",
-        SUBAGENT_DELEGATION_STARTED_EVENT: "prompt-template:subagent:started",
-        SUBAGENT_DELEGATION_UPDATE_EVENT: "prompt-template:subagent:update",
-        SUBAGENT_DELEGATION_RESPONSE_EVENT: "prompt-template:subagent:response",
-        SUBAGENT_DELEGATION_CANCEL_EVENT: "prompt-template:subagent:cancel",
-      }),
-    });
-    assert.equal(loaded.SUBAGENT_DELEGATION_REQUEST_EVENT, "prompt-template:subagent:request");
-    await assert.rejects(loadDelegationApi({
-      sourceProjectRoot: root, explicitRoot: root, agentHome: path.join(root, "unused-agent"),
-      resolveHead: () => PINNED_PI_SUBAGENTS_COMMIT,
-      importer: async () => ({ ...loaded, SUBAGENT_DELEGATION_REQUEST_EVENT: "private:event" }),
-    }), /delegation API mismatch/);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  const packageRoot = path.resolve(".pi/git/github.com/wiizard-chen/pi-subagents");
+  const loaded = await loadDelegationApi({ sourceProjectRoot: process.cwd(), explicitRoot: packageRoot });
+  assert.equal(loaded.SUBAGENT_DELEGATION_REQUEST_EVENT, "prompt-template:subagent:request");
+  await assert.rejects(loadDelegationApi({
+    sourceProjectRoot: process.cwd(), explicitRoot: packageRoot,
+    importer: async (specifier) => ({
+      ...await import(specifier),
+      SUBAGENT_DELEGATION_REQUEST_EVENT: "private:event",
+    }),
+  }), /delegation API mismatch/);
 });
 
 test("emits exactly one structured request and returns correlated started\/update\/response", async () => {

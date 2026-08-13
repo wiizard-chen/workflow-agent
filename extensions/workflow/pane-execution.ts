@@ -323,22 +323,31 @@ export async function withPaneLifecycleLease<T>(
   assertContext(context);
   assertRuntimeDirectorySafe(context);
   const leasePath = path.join(context.runtimeRoot, "lifecycle.lock");
+  const token = randomUUID();
   let handle: number | undefined;
-  let acquired = false;
+  let owned: { dev: number; ino: number } | undefined;
   try {
     handle = fs.openSync(leasePath,
       fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
-    acquired = true;
-    fs.writeFileSync(handle, `${process.pid}\n`);
+    const stat = fs.fstatSync(handle); owned = { dev: stat.dev, ino: stat.ino };
+    fs.writeFileSync(handle, `${JSON.stringify({ schemaVersion: 1, pid: process.pid, token })}\n`); fs.fsyncSync(handle);
     return await fn();
   } catch (error) {
-    if (!acquired && (error as NodeJS.ErrnoException).code === "EEXIST") {
+    if (!owned && (error as NodeJS.ErrnoException).code === "EEXIST") {
       throw new PaneExecutionError("PANE_LIFECYCLE_LOCKED", `Pane lifecycle is already reserved:${leasePath}`);
     }
     throw error;
   } finally {
     if (handle !== undefined) fs.closeSync(handle);
-    if (acquired) fs.rmSync(leasePath, { force: true });
+    if (owned) {
+      try {
+        const stat = fs.lstatSync(leasePath);
+        if (!stat.isSymbolicLink() && stat.dev === owned.dev && stat.ino === owned.ino) {
+          const value = JSON.parse(fs.readFileSync(leasePath, "utf8"));
+          if (value?.token === token) fs.unlinkSync(leasePath);
+        }
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    }
   }
 }
 
