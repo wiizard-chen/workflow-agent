@@ -288,7 +288,7 @@ try {
   await sendPaneWorkflowCommand(paneId, "/wf verify node --test test/e41-runtime.test.js", repo); commandsSent.push("/wf verify node --test test/e41-runtime.test.js"); await waitFor(paneId, repo, /pane verify command saved:node --test test\/e41-runtime\.test\.js/, "strict verify save", 30_000);
   await sendPaneWorkflowCommand(paneId, "/wf split", repo); commandsSent.push("/wf split"); await waitFor(paneId, repo, /prepared-awaiting-go|split\/prepare\/binding complete/, "production split", 1_800_000, /(?:Warning:\s*)?✗ \/wf split:/);
   const afterSplit = bd.children(repo, epicId).filter((issue) => issue.issue_type === "task"); assert.equal(afterSplit.length, 2, "split must create exactly two real tasks");
-  const edges = bd.dependencyEdges(repo, afterSplit.map((issue) => issue.id)).filter((edge) => edge.dependency_type === "blocks"); assert.equal(edges.length, 1, "split must create one dependency edge");
+  const edges = bd.dependencyEdges(repo, afterSplit.map((issue) => issue.id)); assert.equal(edges.length, 1, "split must create one dependency edge");
   const context = resolveCurrentEpicPane(worktreePath); const auto = resolveAutopilotContext(repo, epicId); const splitState = readAutopilotState(auto); assert.equal(splitState?.phase, "prepared-awaiting-go");
   await sendPaneWorkflowCommand(paneId, "/wf go", repo); commandsSent.push("/wf go");
   const deadline = Date.now() + 3_600_000; let state;

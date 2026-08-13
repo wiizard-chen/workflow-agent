@@ -100,6 +100,8 @@ test("E41 smoke binds the visible project pane to the disposable isolated wrappe
   assert.doesNotMatch(source, /--approve|approve: true/);
 });
 test("E41 smoke proves planning, prepared, completion, graph, evidence, and open-pane guards", () => {
+  assert.equal(source.includes("const edges = bd.dependencyEdges(repo, afterSplit.map((issue) => issue.id));"), true);
+  assert.doesNotMatch(source, /dependency_type === "blocks"/);
   for (const phrase of ["planning-awaiting-split", "prepared-awaiting-go", "complete-awaiting-close", "exactly two real tasks", "one dependency edge", "pane must remain open before explicit cleanup", "mainAfter, mainBefore", "finalEvidence", "cleanTree(worktreePath)"]) {
     assert.equal(source.includes(phrase), true, `missing runtime assertion: ${phrase}`);
   }
