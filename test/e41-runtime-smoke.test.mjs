@@ -107,6 +107,13 @@ test("E41 smoke proves planning, prepared, completion, graph, evidence, and open
   }
 });
 
+test("E41 smoke final gate stays inside the strict read-only module closure", () => {
+  assert.match(source, /import \{ banner \} from "\.\.\/src\/banner\.js"/);
+  assert.match(source, /src\/banner\.js exporting `banner`/);
+  assert.doesNotMatch(source, /import \{ readFileSync \} from "node:fs"/);
+  assert.doesNotMatch(source, /readFileSync\("src\/banner/);
+});
+
 test("E41 Trust detection proves the exact prompt across terminal wrapping", () => {
   assert.match(source, /function normalizeTerminalText\(value\)/);
   assert.match(source, /function hasTrustProjectFolderPrompt\(value\)/);

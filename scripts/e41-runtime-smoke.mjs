@@ -255,14 +255,14 @@ try {
   fs.writeFileSync(path.join(repo, "src", "math.js"), "export function add(a, b) { return a + b; }\n");
   fs.writeFileSync(path.join(repo, "test", "e41-runtime.test.js"), [
     'import test from "node:test";', 'import assert from "node:assert/strict";', 'import { add, multiply, subtract } from "../src/math.js";',
-    'import { readFileSync } from "node:fs";', 'test("E41 final fixture", () => { assert.equal(add(2, 3), 5); assert.equal(multiply(6, 7), 42); assert.equal(subtract(9, 4), 5); assert.equal(readFileSync("src/banner.txt", "utf8"), "E41 integrated\\n"); });', "",
+    'import { banner } from "../src/banner.js";', 'test("E41 final fixture", () => { assert.equal(add(2, 3), 5); assert.equal(multiply(6, 7), 42); assert.equal(subtract(9, 4), 5); assert.equal(banner, "E41 integrated\\n"); });', "",
   ].join("\n"));
   run("git", ["add", "."], repo); run("git", ["commit", "-m", "baseline fixture"], repo); run("bd", ["--dolt-auto-commit", "on", "init", "--quiet"], repo);
   epicId = jsonFrom(run("bd", ["--dolt-auto-commit", "on", "-C", repo, "create", "E41 PRD Runtime Smoke", "--type", "epic", "--json"], repo).stdout).id;
   const workflow = { reqId: "e41-runtime-checked-prd", name: "E41 checked approved PRD runtime smoke", repo, mode: "plan", createdAt: new Date().toISOString(), epicId, subtaskIds: [], verifyCommand: "node --test test/e41-runtime.test.js" };
   ensureRequirementDirs(workflow);
   const prdPath = reqPath(workflow, "prd.md");
-  fs.writeFileSync(prdPath, ["# E41 checked approved PRD", "", "Approval status: checked-approved", "", "## Acceptance", "- Task 01 implements multiply and adds exact E41 banner bytes.", "- Task 02 depends on Task 01 and implements subtract while preserving multiply.", "- Final verification passes `node --test test/e41-runtime.test.js` with both tasks reviewed.", "- No task may modify .workflow, .beads, or .pi-subagents.", "", "Task 01: implement multiply(a, b), add src/banner.txt containing exactly `E41 integrated` plus one newline, and update only focused tests.", "Task 02 depends on Task 01: implement subtract(a, b) while preserving add, multiply, banner, and the final explicit test.", ""].join("\n"));
+  fs.writeFileSync(prdPath, ["# E41 checked approved PRD", "", "Approval status: checked-approved", "", "## Acceptance", "- Task 01 implements multiply and adds an exact E41 banner module.", "- Task 02 depends on Task 01 and implements subtract while preserving multiply.", "- Final verification passes `node --test test/e41-runtime.test.js` with both tasks reviewed.", "- No task may modify .workflow, .beads, or .pi-subagents.", "", "Task 01: implement multiply(a, b), add src/banner.js exporting `banner` as exactly `E41 integrated` plus one newline, and update only focused tests.", "Task 02 depends on Task 01: implement subtract(a, b) while preserving add, multiply, banner, and the final explicit test.", ""].join("\n"));
   saveState(workflow);
   const planningBaseline = run("git", ["rev-parse", "HEAD"], repo).stdout.trim();
   run("git", ["add", ".workflow"], repo); run("git", ["commit", "-m", "E41 planning fixture"], repo);
