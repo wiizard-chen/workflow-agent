@@ -837,7 +837,8 @@ console.log("\nregression guards — P0/P1 fixes stay wired:");
     && /需求歧义、PRD\/架构冲突/.test(mgrPrompt)
     && /maxReviewerAutoFixes:\s*3/.test(src)
     && /sameIssueStopAfter:\s*2/.test(src));
-  check("/wf verify without args uses AI suggestion plus explicit user confirmation", /case "verify":[\s\S]*if \(!wf\) cmdPaneVerify\(ctx, rest\);[\s\S]*else await cmdVerify/.test(src)
+  check("/wf verify routes owned pane roots before ambient V1 wf", /case "verify":\s*\{[\s\S]*isCurrentOwnedEpicPaneRoot\(ctx\.cwd\)[\s\S]*cmdPaneVerify\(ctx, rest\)[\s\S]*else if \(wf\) await cmdVerify/.test(src));
+  check("/wf verify keeps no-wf and ordinary V1 fallback behavior", /else if \(wf\) await cmdVerify\(pi, ctx, rest\);[\s\S]*else cmdPaneVerify\(ctx, rest\);/.test(src)
     && /采用 AI 建议的验证命令/.test(src)
     && /verify-command-suggestion\.json/.test(src)
     && /suggestedVerifyCommandRisk/.test(src));

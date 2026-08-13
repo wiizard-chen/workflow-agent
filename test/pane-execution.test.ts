@@ -9,6 +9,7 @@ import {
   createPaneRunState,
   paneRunBlocksClose,
   readPaneRunState,
+  isCurrentOwnedEpicPaneRoot,
   resolveCurrentEpicPane,
   updatePaneRunState,
   withPaneLifecycleLease,
@@ -49,6 +50,19 @@ test("resolves only deterministic owned epic worktrees and keeps runtime state o
   }
 });
 
+test("owned-pane probe is root-exact and fails safe outside pane roots", () => {
+  const f = repoFixture();
+  try {
+    const worktree = ensureEpicWorktree(f.repo, "epic-probe");
+    assert.equal(isCurrentOwnedEpicPaneRoot(worktree.worktreePath), true);
+    assert.equal(isCurrentOwnedEpicPaneRoot(f.repo), false);
+    const nested = path.join(worktree.worktreePath, "nested");
+    fs.mkdirSync(nested);
+    assert.equal(isCurrentOwnedEpicPaneRoot(nested), false);
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
 test("atomically persists strict run state and classifies close blockers", () => {
   const f = repoFixture();
   try {

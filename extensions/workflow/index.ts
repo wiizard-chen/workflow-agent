@@ -15,6 +15,7 @@ import {
   cmdWfGo, cmdWfPause, cmdWfStop, cmdWfContinue,
   confirmAndSaveSuggestedVerifyCommand,
 } from "./commands.ts";
+import { isCurrentOwnedEpicPaneRoot } from "./pane-execution.ts";
 import {
   CONFIG, baseActiveTools, activeDevToolCallId, mgrHasSplit, mgrTasksProcessed,
   lastAssistantText, usageByModel, loadConfig, setConfig, setWorkflow,
@@ -336,8 +337,9 @@ export default function workflowExtension(pi: ExtensionAPI): void {
           case "abort": await cmdAbort(pi, ctx); break;
           case "execute": await cmdExecute(pi, ctx, rest); break;
           case "verify": {
-            if (!wf) cmdPaneVerify(ctx, rest);
-            else await cmdVerify(pi, ctx, rest);
+            if (isCurrentOwnedEpicPaneRoot(ctx.cwd)) cmdPaneVerify(ctx, rest);
+            else if (wf) await cmdVerify(pi, ctx, rest);
+            else cmdPaneVerify(ctx, rest);
             break;
           }
           default:

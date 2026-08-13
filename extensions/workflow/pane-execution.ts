@@ -111,6 +111,21 @@ export function resolveCurrentEpicPane(cwd: string, options: EpicWorktreeOptions
   };
 }
 
+export function isCurrentOwnedEpicPaneRoot(cwd: string): boolean {
+  try {
+    const context = resolveCurrentEpicPane(cwd);
+    // The resolver accepts paths below a worktree root; /wf verify must not.
+    return fs.realpathSync(cwd) === context.worktreePath;
+  } catch (error) {
+    // Ordinary/non-Git/non-owned locations are expected probe misses. Preserve
+    // unexpected resolver failures so malformed pane configuration is visible.
+    if (error instanceof PaneExecutionError
+      && (error.code === "GIT_COMMAND_FAILED" && (error.details.args as string[] | undefined)?.[0] === "rev-parse"
+        || ["NOT_AN_EPIC_PANE", "NOT_AN_OWNED_EPIC_PANE"].includes(error.code))) return false;
+    throw error;
+  }
+}
+
 function pathWithin(child: string, parent: string): boolean {
   const relative = path.relative(parent, child);
   return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
