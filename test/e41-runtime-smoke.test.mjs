@@ -50,8 +50,19 @@ test("E41 smoke is fail-closed against bypasses and unsafe automation", () => {
 });
 
 test("E41 smoke binds every pane Pi launch to an isolated source-provenance home", () => {
-  assert.match(source, /PI_CODING_AGENT_DIR/);
-  assert.match(source, /configureIsolatedPiHome/);
+  assert.equal(source.includes("sourceCheckout"), true);
+  assert.equal(source.includes("materializeExactPiSubagentsSnapshot"), true);
+  assert.match(source, /git.*archive/);
+  assert.match(source, /git.*hash-object/);
+  assert.match(source, /installExactPinnedDependencies/);
+  assert.match(source, /npm_config_offline/);
+  assert.match(source, /npm_config_ignore_scripts/);
+  assert.match(source, /trackedHashes/);
+  assert.match(source, /committedLockSha256/);
+  assert.doesNotMatch(source, /fs\.readFileSync\(path\.join\(sourceCheckout, "package-lock\.json"\)/);
+  assert.doesNotMatch(source, /fs\.cpSync\(sourceCheckout/);
+  assert.doesNotMatch(source, /path\.join\(sourceCheckout, "node_modules"/);
+  assert.doesNotMatch(source, /fs\.cpSync\(sourceCheckout, piSubagentsRoot/);
   assert.match(source, /packages: \[sourceRoot, `git:github\.com\/wiizard-chen\/pi-subagents@\$\{PINNED_PI_SUBAGENTS_COMMIT\}`\]/);
   assert.match(source, /workflow-agent-e17-visible-panes/);
   assert.match(source, /staleGlobalRejected: true/);

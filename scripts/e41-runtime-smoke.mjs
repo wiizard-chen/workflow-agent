@@ -19,8 +19,8 @@ import * as bd from "../extensions/bd.ts";
 
 if (process.env.HERDR_ENV !== "1" || !process.env.HERDR_PANE_ID) throw new Error("E41 runtime smoke must run inside a visible Herdr pane");
 
-function run(command, args, cwd, allowFailure = false, env = process.env) {
-  const result = spawnSync(command, args, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 128 * 1024 * 1024 });
+function run(command, args, cwd, allowFailure = false, env = process.env, encoding = "utf8") {
+  const result = spawnSync(command, args, { cwd, env, encoding, stdio: ["ignore", "pipe", "pipe"], maxBuffer: 128 * 1024 * 1024 });
   if (!allowFailure && result.status !== 0) throw new Error(`${command} ${args.join(" ")} failed: ${result.stderr || result.stdout || result.error?.message || result.status}`);
   return { status: result.status ?? 1, stdout: result.stdout || "", stderr: result.stderr || "" };
 }
@@ -28,21 +28,83 @@ function shellQuote(value) {
   if (process.platform === "win32") return `"${value.replaceAll('"', '\\"')}"`;
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
+function canonicalNpmCli() {
+  const node = fs.realpathSync(process.execPath);
+  const candidate = path.resolve(path.dirname(node), "..", "lib", "node_modules", "npm", "bin", "npm-cli.js");
+  const npmCli = fs.realpathSync(candidate);
+  const stat = fs.lstatSync(npmCli);
+  assert.equal(stat.isFile(), true, `trusted canonical npm CLI unavailable: ${candidate}`);
+  assert.equal(stat.isSymbolicLink(), false, `npm CLI must not be a symlink: ${candidate}`);
+  return npmCli;
+}
+function installExactPinnedDependencies(snapshotRoot, lockSha256) {
+  const configuredCache = process.env.WF_PI_SUBAGENTS_NPM_CACHE || path.join(os.homedir(), ".npm");
+  const npmCache = fs.realpathSync(path.resolve(configuredCache));
+  const cacheStat = fs.lstatSync(npmCache);
+  assert.equal(cacheStat.isDirectory(), true, `offline npm cache unavailable: ${configuredCache}`);
+  assert.equal(cacheStat.isSymbolicLink(), false, `offline npm cache must not be a symlink: ${configuredCache}`);
+  const npmHome = fs.mkdtempSync(path.join(snapshotRoot, ".npm-home-"));
+  const userConfig = path.join(npmHome, "user.npmrc");
+  const globalConfig = path.join(npmHome, "global.npmrc");
+  fs.writeFileSync(userConfig, "", { mode: 0o600 });
+  fs.writeFileSync(globalConfig, "", { mode: 0o600 });
+  const env = {
+    ...process.env,
+    HOME: npmHome,
+    TMPDIR: npmHome,
+    PATH: `${path.dirname(fs.realpathSync(process.execPath))}:/usr/bin:/bin`,
+    npm_config_cache: npmCache,
+    npm_config_offline: "true",
+    npm_config_ignore_scripts: "true",
+    npm_config_audit: "false",
+    npm_config_fund: "false",
+    npm_config_registry: "http://127.0.0.1:9",
+    npm_config_proxy: "http://127.0.0.1:9",
+    npm_config_https_proxy: "http://127.0.0.1:9",
+    npm_config_userconfig: userConfig,
+    npm_config_globalconfig: globalConfig,
+  };
+  const result = run(process.execPath, [canonicalNpmCli(), "ci", "--omit=dev", "--ignore-scripts", "--offline", "--audit=false", "--fund=false"], snapshotRoot, true, env);
+  fs.rmSync(npmHome, { recursive: true, force: true });
+  if (result.status !== 0) throw new Error(`offline npm ci failed for exact pi-subagents snapshot (cache ${npmCache}): ${(result.stderr || result.stdout).trim().slice(-4000)}`);
+  assert.equal(sha256File(path.join(snapshotRoot, "package-lock.json")), lockSha256, "npm ci mutated the committed package-lock.json");
+  fs.rmSync(path.join(snapshotRoot, "node_modules", ".bin"), { recursive: true, force: true });
+}
+function materializeExactPiSubagentsSnapshot(root, sourceCheckout) {
+  const piSubagentsRoot = path.join(root, "pi-agent", "git", "github.com", "wiizard-chen", "pi-subagents");
+  const archive = path.join(root, "pi-subagents-pinned.tar");
+  fs.mkdirSync(path.dirname(piSubagentsRoot), { recursive: true, mode: 0o700 });
+  assert.equal(run("git", ["-C", sourceCheckout, "rev-parse", "HEAD"], root).stdout.trim(), PINNED_PI_SUBAGENTS_COMMIT);
+  const entries = run("git", ["-C", sourceCheckout, "ls-tree", "-r", "--name-only", PINNED_PI_SUBAGENTS_COMMIT], root).stdout.trim().split("\n").filter(Boolean);
+  assert.equal(entries.some((entry) => entry === "node_modules" || entry.startsWith("node_modules/")), false, "pinned Git tree must not contain node_modules");
+  run("git", ["-C", sourceCheckout, "archive", "--format=tar", `--output=${archive}`, PINNED_PI_SUBAGENTS_COMMIT], root);
+  fs.mkdirSync(piSubagentsRoot, { recursive: true, mode: 0o700 });
+  run("tar", ["-xf", archive, "-C", piSubagentsRoot], root);
+  const committedLock = run("git", ["-C", sourceCheckout, "show", `${PINNED_PI_SUBAGENTS_COMMIT}:package-lock.json`], root).stdout;
+  const committedLockSha256 = createHash("sha256").update(committedLock).digest("hex");
+  assert.equal(sha256File(path.join(piSubagentsRoot, "package-lock.json")), committedLockSha256);
+  const trackedHashes = [];
+  for (const relative of entries) {
+    const file = path.join(piSubagentsRoot, ...relative.split("/"));
+    const stat = fs.lstatSync(file);
+    assert.equal(stat.isFile(), true, `snapshot entry must be a file: ${relative}`);
+    assert.equal(stat.isSymbolicLink(), false, `snapshot entry must not be a symlink: ${relative}`);
+    const expectedOid = run("git", ["-C", sourceCheckout, "hash-object", "--", relative], piSubagentsRoot).stdout.trim();
+    const actualOid = run("git", ["hash-object", "--", file], root).stdout.trim();
+    assert.equal(expectedOid, actualOid, `snapshot hash drift: ${relative}`);
+    trackedHashes.push({ path: relative, gitBlob: expectedOid });
+  }
+  installExactPinnedDependencies(piSubagentsRoot, committedLockSha256);
+  return { piSubagentsRoot, committedLockSha256, trackedEntries: entries, trackedHashes };
+}
 function configureIsolatedPiHome(root, sourceRoot) {
   const agentHome = path.join(root, "pi-agent");
   const sessionDir = path.join(agentHome, "sessions");
   const sourceCheckout = path.join(sourceRoot, ".pi", "git", "github.com", "wiizard-chen", "pi-subagents");
-  const piSubagentsRoot = path.join(agentHome, "git", "github.com", "wiizard-chen", "pi-subagents");
   const wrapper = path.join(root, "pi-wrapper");
   fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
-  assert.equal(run("git", ["-C", sourceCheckout, "rev-parse", "HEAD"], sourceRoot).stdout.trim(), PINNED_PI_SUBAGENTS_COMMIT);
-  const committedLock = run("git", ["-C", sourceCheckout, "show", `${PINNED_PI_SUBAGENTS_COMMIT}:package-lock.json`], sourceRoot).stdout;
-  assert.equal(fs.readFileSync(path.join(sourceCheckout, "package-lock.json"), "utf8"), committedLock, "pi-subagents package-lock must match the pinned committed blob");
-  fs.mkdirSync(path.dirname(piSubagentsRoot), { recursive: true, mode: 0o700 });
-  fs.cpSync(sourceCheckout, piSubagentsRoot, { recursive: true, errorOnExist: true });
-  // The checkout is an input only: normalize the copied lockfile to the exact pinned blob.
-  fs.writeFileSync(path.join(piSubagentsRoot, "package-lock.json"), committedLock, { mode: 0o600 });
-  assert.equal(fs.readFileSync(path.join(piSubagentsRoot, "package-lock.json"), "utf8"), committedLock);
+  const snapshot = materializeExactPiSubagentsSnapshot(root, sourceCheckout);
+  const piSubagentsRoot = snapshot.piSubagentsRoot;
   const userAgentHome = path.join(os.homedir(), ".pi", "agent");
   for (const file of ["models.json", "auth.json"]) {
     const source = path.join(userAgentHome, file);
@@ -69,7 +131,7 @@ function configureIsolatedPiHome(root, sourceRoot) {
   ].join("\n");
   fs.writeFileSync(wrapper, wrapperSource, { mode: 0o700 });
   fs.chmodSync(wrapper, 0o700);
-  return { agentHome, sessionDir, piSubagentsRoot, settings, wrapper, wrapperSource };
+  return { agentHome, sessionDir, piSubagentsRoot, settings, wrapper, wrapperSource, snapshot };
 }
 function assertIsolatedPiProvenance(pi, cwd, isolated, sourceRoot) {
   const env = { ...process.env, PI_CODING_AGENT_DIR: isolated.agentHome, PI_CODING_AGENT_SESSION_DIR: isolated.sessionDir, WF_PI_SUBAGENTS_ROOT: isolated.piSubagentsRoot };
@@ -202,7 +264,7 @@ try {
   const stateFile = exactFile(auto.statePath); const prdFile = exactFile(prdPath); runtimeRoot = context.runsRoot;
   const delivery = state.deliveryManifestPath ? readDeliveryManifestSnapshot(state.deliveryManifestPath) : undefined;
   const bindingReceipt = state.deliveryBindingPath ? readDeliveryBinding(state.deliveryBindingPath) : undefined;
-  receipt = { ok: true, versions: { pi: process.env.WF_PI_RUNTIME_VERSION, herdr: run("herdr", ["--version"], repo).stdout.trim(), piSubagentsCommit: PINNED_PI_SUBAGENTS_COMMIT, projectPanesApi: api.PROJECT_PANES_API_VERSION }, sourceProvenance: { sourceRoot, workflowPackage: sourceRoot, isolatedAgentHome: isolatedPi.agentHome, piSubagentsRoot: isolatedPi.piSubagentsRoot, settingsPackages: isolatedPi.settings.packages, startupPackageList: startupProvenance, staleGlobalRejected: true, paneBindingCommand: binding.command, wrapper: { path: wrapperReceipt.path, sha256: wrapperReceipt.sha256, bytes: wrapperReceipt.bytes, mode: "0700", exactPiBinary: globalPi, exports: ["PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "WF_PI_SUBAGENTS_ROOT", "WF_PI_RUNTIME_VERSION", "PI_OFFLINE", "PI_SUBAGENT_PI_BINARY"] } }, epicId, paneId, branch, worktreePath, main: { before: mainBefore, after: mainAfter, unchanged: true }, planning: { state: stateFile, prd: prdFile, phase: "planning-awaiting-split" }, trust: { promptObserved: true, before: trustBefore.trust, extensionInferred: false }, verify: { command: "node --test test/e41-runtime.test.js" }, split: { taskIds: afterSplit.map((issue) => issue.id), dependencyCount: edges.length }, delivery: { manifest: delivery?.sha256, binding: bindingReceipt?.sha256, closed: 2 }, commandsSent, goCount: 1, nextCount: 0, reviewCount: 0, continueCount: 0, completion: { phase: state.phase, paneOpenBeforeCleanup: true, finalEvidence: state.finalEvidence }, cleanup: { automaticClose: false, merge: false, push: false, release: false } };
+  receipt = { ok: true, versions: { pi: process.env.WF_PI_RUNTIME_VERSION, herdr: run("herdr", ["--version"], repo).stdout.trim(), piSubagentsCommit: PINNED_PI_SUBAGENTS_COMMIT, projectPanesApi: api.PROJECT_PANES_API_VERSION }, sourceProvenance: { sourceRoot, workflowPackage: sourceRoot, isolatedAgentHome: isolatedPi.agentHome, piSubagentsRoot: isolatedPi.piSubagentsRoot, snapshotCommit: PINNED_PI_SUBAGENTS_COMMIT, snapshotLockSha256: isolatedPi.snapshot.committedLockSha256, snapshotTrackedHashes: isolatedPi.snapshot.trackedHashes, snapshotExcludesMutableCheckout: true, snapshotExcludesSourceNodeModules: true, settingsPackages: isolatedPi.settings.packages, startupPackageList: startupProvenance, staleGlobalRejected: true, paneBindingCommand: binding.command, wrapper: { path: wrapperReceipt.path, sha256: wrapperReceipt.sha256, bytes: wrapperReceipt.bytes, mode: "0700", exactPiBinary: globalPi, exports: ["PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "WF_PI_SUBAGENTS_ROOT", "WF_PI_RUNTIME_VERSION", "PI_OFFLINE", "PI_SUBAGENT_PI_BINARY"] } }, epicId, paneId, branch, worktreePath, main: { before: mainBefore, after: mainAfter, unchanged: true }, planning: { state: stateFile, prd: prdFile, phase: "planning-awaiting-split" }, trust: { promptObserved: true, before: trustBefore.trust, extensionInferred: false }, verify: { command: "node --test test/e41-runtime.test.js" }, split: { taskIds: afterSplit.map((issue) => issue.id), dependencyCount: edges.length }, delivery: { manifest: delivery?.sha256, binding: bindingReceipt?.sha256, closed: 2 }, commandsSent, goCount: 1, nextCount: 0, reviewCount: 0, continueCount: 0, completion: { phase: state.phase, paneOpenBeforeCleanup: true, finalEvidence: state.finalEvidence }, cleanup: { automaticClose: false, merge: false, push: false, release: false } };
   const closed = await cmdPaneClose({ cwd: repo, ui: { notify() {} } }, epicId); assert.equal(closed[0]?.ok, true, closed[0]?.error); cleanup.pane = true;
 } catch (error) { if (paneId && fs.existsSync(repo)) console.error(`--- E41 pane output ---\n${paneText(paneId, repo, "1400")}\n--- end E41 pane output ---`); throw error; }
 finally {
