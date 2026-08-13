@@ -111,6 +111,16 @@ test("E41 Trust detection proves the exact prompt across terminal wrapping", () 
   assert.equal(/Trust project folder\\?/.test("Trust another folder?"), false, "detection must prove the exact Trust UI");
 });
 
+test("E41 pane command submission is bounded and confirms the composer cleared", () => {
+  assert.match(source, /async function sendPaneWorkflowCommand\(paneId, command, repo\)/);
+  assert.match(source, /function paneComposerContainsExactCommand\(value, command\)/);
+  assert.match(source, /function paneAgentStatus\(paneId, repo\)/);
+  assert.match(source, /for \(let enterAttempt = 1; enterAttempt <= 2; enterAttempt \+= 1\)/);
+  assert.match(source, /const deadline = Date\.now\(\) \+ 5_000/);
+  assert.match(source, /pane command was not submitted after bounded Enter confirmation/);
+  assert.equal(calls.filter((node) => callee(node) === "sendPaneWorkflowCommand").every((node) => node.parent && ts.isAwaitExpression(node.parent)), true, "every workflow command submission must be awaited");
+});
+
 test("E41 cleanup always verifies public pane removal and only falls back to direct Herdr close", () => {
   const cleanupStart = source.indexOf("async function closePaneAndVerify");
   const finallyStart = source.indexOf("finally {");

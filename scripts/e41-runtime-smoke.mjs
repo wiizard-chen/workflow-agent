@@ -154,7 +154,23 @@ function assertIsolatedPiProvenance(pi, cwd, isolated, sourceRoot) {
 function jsonFrom(output) { const start = output.search(/[\[{]/); if (start < 0) throw new Error(`No JSON in output: ${output}`); const value = JSON.parse(output.slice(start)); return Array.isArray(value) ? value[0] : value; }
 function sha256File(file) { return createHash("sha256").update(fs.readFileSync(file)).digest("hex"); }
 function paneText(paneId, repo, lines = "500") { return run("herdr", ["pane", "read", paneId, "--source", "recent-unwrapped", "--lines", lines, "--format", "text"], repo).stdout; }
-function sendPaneWorkflowCommand(paneId, command, repo) { run("herdr", ["pane", "send-text", paneId, command], repo); run("herdr", ["pane", "send-keys", paneId, "enter"], repo); }
+function paneComposerContainsExactCommand(value, command) { return value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(-16).includes(command); }
+function paneAgentStatus(paneId, repo) { const value = jsonFrom(run("herdr", ["pane", "get", paneId], repo).stdout); return value?.result?.pane?.agent_status; }
+async function sendPaneWorkflowCommand(paneId, command, repo) {
+  assert.equal(paneComposerContainsExactCommand(paneText(paneId, repo, "80"), command), false, `pane composer already contains command:${command}`);
+  run("herdr", ["pane", "send-text", paneId, command], repo);
+  for (let enterAttempt = 1; enterAttempt <= 2; enterAttempt += 1) {
+    run("herdr", ["pane", "send-keys", paneId, "enter"], repo);
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const text = paneText(paneId, repo, "80");
+      if (!paneComposerContainsExactCommand(text, command)) return { enterAttempts: enterAttempt };
+      if (paneAgentStatus(paneId, repo) !== "idle") return { enterAttempts: enterAttempt };
+    }
+  }
+  throw new Error(`pane command was not submitted after bounded Enter confirmation:${command}\n${paneText(paneId, repo, "120")}`);
+}
 function acceptTrust(paneId, repo) { run("herdr", ["pane", "send-keys", paneId, "enter"], repo); }
 function normalizeTerminalText(value) { return value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim(); }
 function hasTrustProjectFolderPrompt(value) { return /Trust project folder\?/.test(normalizeTerminalText(value)); }
@@ -259,12 +275,12 @@ try {
   const trustPrompt = await waitFor(paneId, repo, hasTrustProjectFolderPrompt, "Trust prompt", 30_000);
   const trustBefore = (await api.getProjectPaneStatus({ cwd: worktreePath })).data;
   assert.equal(trustBefore.trust, "human-verification-required"); acceptTrust(paneId, repo); await new Promise((resolve) => setTimeout(resolve, 1500));
-  sendPaneWorkflowCommand(paneId, "/wf verify node --test test/e41-runtime.test.js", repo); commandsSent.push("/wf verify node --test test/e41-runtime.test.js"); await waitFor(paneId, repo, /pane verify command saved:node --test test\/e41-runtime\.test\.js/, "strict verify save", 30_000);
-  sendPaneWorkflowCommand(paneId, "/wf split", repo); commandsSent.push("/wf split"); await waitFor(paneId, repo, /prepared-awaiting-go|split\/prepare\/binding complete/, "production split", 1_800_000);
+  await sendPaneWorkflowCommand(paneId, "/wf verify node --test test/e41-runtime.test.js", repo); commandsSent.push("/wf verify node --test test/e41-runtime.test.js"); await waitFor(paneId, repo, /pane verify command saved:node --test test\/e41-runtime\.test\.js/, "strict verify save", 30_000);
+  await sendPaneWorkflowCommand(paneId, "/wf split", repo); commandsSent.push("/wf split"); await waitFor(paneId, repo, /prepared-awaiting-go|split\/prepare\/binding complete/, "production split", 1_800_000);
   const afterSplit = bd.children(repo, epicId).filter((issue) => issue.issue_type === "task"); assert.equal(afterSplit.length, 2, "split must create exactly two real tasks");
   const edges = bd.dependencyEdges(repo, afterSplit.map((issue) => issue.id)).filter((edge) => edge.dependency_type === "blocks"); assert.equal(edges.length, 1, "split must create one dependency edge");
   const context = resolveCurrentEpicPane(worktreePath); const auto = resolveAutopilotContext(repo, epicId); const splitState = readAutopilotState(auto); assert.equal(splitState?.phase, "prepared-awaiting-go");
-  sendPaneWorkflowCommand(paneId, "/wf go", repo); commandsSent.push("/wf go");
+  await sendPaneWorkflowCommand(paneId, "/wf go", repo); commandsSent.push("/wf go");
   const deadline = Date.now() + 3_600_000; let state;
   while (Date.now() < deadline) { state = readAutopilotState(auto); if (state?.phase === "complete-awaiting-close") break; if (state?.phase === "awaiting-human") throw new Error(`E41 autopilot requires human attention: ${state.attention?.category}:${state.attention?.reason}`); await new Promise((resolve) => setTimeout(resolve, 1000)); }
   assert.equal(state?.phase, "complete-awaiting-close", `E41 did not complete: ${JSON.stringify(state)}`);
