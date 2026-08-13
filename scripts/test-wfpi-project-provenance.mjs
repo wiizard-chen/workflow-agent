@@ -56,8 +56,9 @@ const baseEnv = {
   WF_PI_RUNTIME_VERSION: "0.84.1",
   PI_OFFLINE: "1",
 };
-delete baseEnv.PI_SUBAGENT_EXTRA_AGENT_DIRS;
-delete baseEnv.PI_SUBAGENT_PARENT_SESSION;
+for (const key of Object.keys(baseEnv)) {
+  if (key.startsWith("PI_SUBAGENT_")) delete baseEnv[key];
+}
 
 async function diagnosticRun(label, executable, args, cwd, env) {
   const result = await new Promise((resolve, reject) => {

@@ -356,7 +356,7 @@ export default function workflowExtension(pi: ExtensionAPI): void {
               "/wf prepare <epicId>    从 canonical main root 绑定 PRD/split/task/baseline，生成 external delivery manifest 并分配全部 task",
               "/wf build <epicId>      task 尚不存在时创建/复用 exact-baseline planning worktree，打开 pane 并写 planning-awaiting-split；已有 delivery 保留 E40 recovery build",
               "/wf split               仅在 owned planning pane 启动 fresh read-only splitter，验证后 materialize/readback/prepare/promote 到 prepared-awaiting-go",
-              "/wf go                  严格串行运行 dev→integration→review，直到 typed attention 或 E41.5 final-stage seam",
+              "/wf go                  严格串行运行 dev→integration→review，并完成 delivery-bound final verify/final reviewer；停止在 complete-awaiting-close（不会自动 close/merge/push/release）",
               "/wf pause [原因]         cooperative pause；最近安全 role boundary 生效，不声称 mid-tool kill",
               "/wf continue <决策摘要>  失败/歧义时必填；写入并 readback Beads 后创建 fresh controller attempt",
               "/wf stop [原因]          停止后续调度并保留现场证据",
@@ -369,7 +369,7 @@ export default function workflowExtension(pi: ExtensionAPI): void {
               "/wf abort               回滚到 execute baseline,task reopen,回到 plan",
               "/wf bug <描述>          在当前 epic 创建 bug",
               "/wf task <描述>         在当前 epic 创建 task",
-              "/wf verify [cmd]        epic pane 中保存/显示安全 verify command；V1 active workflow 保持原确认流程",
+              "/wf verify [cmd]        epic pane 中保存严格直接的 node --test <explicit path> verify command（E40 recovery 历史路径仍可见）",
             ].join("\n"), "info");
         }
       },

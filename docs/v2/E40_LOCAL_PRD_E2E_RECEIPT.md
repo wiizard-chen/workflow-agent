@@ -1,5 +1,7 @@
 # E40 Local PRD-to-Reviewed-Branch Receipt
 
+> **E40 remains the permanent manual recovery/debug proof.** E41 is additive: this historical receipt continues to prove four human role commands, no auto-next, and explicit idle close. Its historical `npm test` command and hashes are intentionally unchanged.
+
 Status: **PASS**
 Epic: `workflow-agent-c2b.34`
 Branch: `wf/e40-local-prd-e2e`

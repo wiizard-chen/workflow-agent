@@ -460,6 +460,10 @@ GitHub Pages is a presentation and distribution layer, not the only source of tr
 - forcing ordinary quick Pi work into workflow governance;
 - implementing every cloud release or observability vendor in the first Initiative.
 
+## 12.3 V2-Lite local proving profile / implementation note (non-authoritative)
+
+E17/E31/E40/E41 are a foreground, visible, single-user bridge proving one-writer and fail-closed primitives before the persistent `workflowd` target. E41 adds pane-side read-only splitting and bounded run-to-attention; it is not a daemon or background scheduler and never changes V2 authority, migration, GitHub, release, or workflowd design. Evidence is recorded in the [E17 receipt](./E17_PROJECT_PANES_RECEIPT.md), [E31 receipt](./E31_MANUAL_TASK_EXECUTION_RECEIPT.md), [E40 receipt](./E40_LOCAL_PRD_E2E_RECEIPT.md), and [E41 receipt](./E41_SUPERVISED_AUTOPILOT_RECEIPT.md).
+
 ---
 
 ## 13. Success Criteria

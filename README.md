@@ -148,9 +148,12 @@ WF_AGENT_HOME=/path wfpi      # 自定义 workflow-agent 路径
 
 辅助命令:`/wf research [主题]`、`/wf analyze [--refresh]`、`/wf oracle`、`/wf status`、`/plan`、`/wf abort`。`researcher/scout/oracle` 只提供 advisory context，不修改 Beads、不替代 PRD writer，也不进入 close/finalize evidence。`/wf verify` 的命令不能为空；没有验证命令时 `/execute` 直接报错。
 
-### V2-Lite 本地 PRD → reviewed epic branch（E17 + E31 + E40）
+### V2-Lite 本地 PRD → reviewed epic branch（E17 + E31 + E40 + E41）
 
-这组命令把已批准 PRD、production task split、delivery prepare 和可见 pane 的逐 task 执行串成手动、可观察的本地流程。它不替代 V1 `/execute`；`/execute --dry-run` 在这里仅负责生成/复用 production task 图，`prepare` 固化交付身份，`build` 只开 pane。只有人类显式输入 `next`/`review` 才会各启动一个 foreground role：
+E41 推荐路径是 `/wf build <epicId>` → 人工 Trust → `/wf verify node --test <explicit test>` → `/wf split` → 一次 `/wf go` → typed attention 或 `complete-awaiting-close` → 显式 `/wf close`。E41 的 pane verify 严格要求直接、仓库内显式测试文件路径（例如 `node --test test/e41-runtime.test.js`），不接受 `npm test` 或其他间接命令。`/wf pause`、`/wf stop`、`/wf continue`、`/wf status` 和 `/wf help` 提供可观察的人工控制与下一步指引；持久化 running 状态必须先 reconciliation，系统不会隐式 resume、retry、next、review、close、merge、push 或 release。
+
+这组命令把已批准 PRD、production task split、delivery prepare 和可见 pane 的执行串成手动、可观察的本地流程。它不替代 V1 `/execute`；E41 的 `/wf go` 才启动严格串行 role：
+
 
 ```text
 /execute --dry-run         # 对 approved PRD 生成/复用 production spec + Beads task/dependency/split manifest；不派 dev
@@ -163,7 +166,7 @@ WF_AGENT_HOME=/path wfpi      # 自定义 workflow-agent 路径
 /wf close <epicId...>      # 必须显式 epic；仅在 owning pane idle 且无 blocking run 时关闭；保留 reviewed worktree/branch
 ```
 
-推荐的 E40 人工顺序：
+E40 仍是 **manual recovery/debug path**，以下历史顺序继续证明四个显式 role 命令、no-auto-next 与 idle close；其历史 receipt 中的 `npm test` 不改写：
 
 1. 在主 session 讨论并批准 PRD，配置 `/wf verify <cmd>`。
 2. 运行 `/execute --dry-run`，检查已真实创建的 task/spec/dependency 图；此步不派 dev、不改业务代码。
@@ -175,7 +178,7 @@ WF_AGENT_HOME=/path wfpi      # 自定义 workflow-agent 路径
 
 默认 worktree 位于主仓库同级的 `.wf/<repo>/<epicId>`，branch 固定为 `epic/<epicId>`；测试可用 `WF_EPIC_WORKTREE_ROOT` 覆盖根目录。`/wf next` 通过 `pi-subagents/delegation` public structured events 启动一个 fresh dev；SPIKE-4 是 E40 之后的可选实验且当前仍未通过/未授权，因此不使用 `workflowScript`、fanout 或 managed task worktree。dev 不 stage/commit/reset/clean；成功响应由 workflow 使用独立临时 index 捕获 tracked/untracked/deletion/binary plain patch，随后按 `git apply --check` → `git apply --index` → `git diff --cached --check` → `wf task <taskId> (run=<runId>)` commit 集成。失败/中断在 capture 前保留 dev 现场并标记 `partial-cleanup`；capture 已成功后的 apply/check/commit 失败保留 patch/capture manifest 与当时的真实 index/worktree 现场并标记 `integration-failed`。两类失败都不会自动 reset/clean、next、resume 或 retry。
 
-当前版本门固定为 Pi `0.84.1`、Herdr `0.8.0` 与 exact fork commit `70a141cb32279659c2ea2682f6f0063b085cfa2d`；任一漂移都会 fail closed，需先重跑 SPIKE-3。可运行 `npm run smoke:e17-runtime` 重放 pane lifecycle，`npm run smoke:e31-runtime` 重放单 task Trust → dev/integration → review → close，或 `npm run smoke:e40-runtime` 重放 checked PRD → production split → prepare → 两个依赖 task 的显式 dev/review → reviewed branch → idle close。永久结果见 `docs/v2/E17_PROJECT_PANES_RECEIPT.md`、`docs/v2/E31_MANUAL_TASK_EXECUTION_RECEIPT.md` 与 `docs/v2/E40_LOCAL_PRD_E2E_RECEIPT.md`。
+当前版本门固定为 Pi `0.84.1`、Herdr `0.8.0` 与 exact fork commit `70a141cb32279659c2ea2682f6f0063b085cfa2d`；任一漂移都会 fail closed，需先重跑 SPIKE-3。可运行 `npm run test:e41-static` 检查 E41 静态策略，`npm run smoke:e41-runtime` 重放真实 build → Trust → strict verify → production split → one-go → delivery final verify/reviewer → complete-awaiting-close；也可运行 `npm run smoke:e17-runtime`、`npm run smoke:e31-runtime` 与 `npm run smoke:e40-runtime`。永久结果见 `docs/v2/E17_PROJECT_PANES_RECEIPT.md`、`docs/v2/E31_MANUAL_TASK_EXECUTION_RECEIPT.md`、`docs/v2/E40_LOCAL_PRD_E2E_RECEIPT.md` 与 `docs/v2/E41_SUPERVISED_AUTOPILOT_RECEIPT.md`。
 
 ## 经理 prompt(可编辑)
 

@@ -1001,6 +1001,10 @@ V2 is developed side-by-side with V1. A Workflow Initiative has an authoritative
 - Migration acquires a lease, freezes V1 mutation, validates Beads/Git/evidence, writes and reads back the V2 generation marker, then enables V2 authority.
 - Failure before confirmation leaves V1 authoritative.
 
+### 27.4 V2-Lite local proving profile / implementation note (non-authoritative)
+
+E17/E31/E40/E41 are a foreground, visible, single-user bridge proving one-writer and fail-closed primitives before the persistent `workflowd` target. E41 adds pane-side read-only splitting and bounded run-to-attention, not a daemon or background scheduler. This profile never changes target V2 authority, migration, GitHub, release, or workflowd design. See the [E17](./E17_PROJECT_PANES_RECEIPT.md), [E31](./E31_MANUAL_TASK_EXECUTION_RECEIPT.md), [E40](./E40_LOCAL_PRD_E2E_RECEIPT.md), and [E41](./E41_SUPERVISED_AUTOPILOT_RECEIPT.md) receipts.
+
 ### 27.2 Import classes
 
 - PLAN-only V1: import PRD as a Single-Epic Initiative draft and rerun readiness.
