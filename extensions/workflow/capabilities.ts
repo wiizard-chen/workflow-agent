@@ -307,7 +307,8 @@ export async function validateSplitterBasePreflight(
   if (!result.ok) return { ok: false, error: `splitter base preflight 失败:${result.message}` };
 
   const contract = result.contract;
-  if (contract.agent.source !== "project" || path.resolve(contract.agent.filePath) !== path.resolve(expected.agentFile)) {
+  const trustedBundledSource = contract.agent.source === "project" || contract.agent.source === "package";
+  if (!trustedBundledSource || path.resolve(contract.agent.filePath) !== path.resolve(expected.agentFile)) {
     return { ok: false, error: `splitter agent source drift:${contract.agent.source} (${contract.agent.filePath})` };
   }
   const effectiveModel = contract.model === `${expected.model}:${expected.effort}` ? expected.model : contract.model;
@@ -412,7 +413,8 @@ export async function validateFinalReviewerBasePreflight(
     outputSchema: schema, model: input.model, thinking: input.thinking, artifacts: input.artifacts, runId: input.requestId, capabilityCeiling });
   if (!result.ok) return { ok: false, error: `final-reviewer base preflight 失败:${result.message}` };
   const contract = result.contract;
-  if (contract.agent.source !== "project" || path.resolve(contract.agent.filePath) !== path.resolve(expected.agentFile)) return { ok: false, error: `final-reviewer agent source drift:${contract.agent.source} (${contract.agent.filePath})` };
+  const trustedBundledSource = contract.agent.source === "project" || contract.agent.source === "package";
+  if (!trustedBundledSource || path.resolve(contract.agent.filePath) !== path.resolve(expected.agentFile)) return { ok: false, error: `final-reviewer agent source drift:${contract.agent.source} (${contract.agent.filePath})` };
   const effectiveModel = contract.model === `${expected.model}:${expected.effort}` ? expected.model : contract.model;
   if (contract.runId !== input.requestId || contract.context !== "fresh" || effectiveModel !== expected.model || contract.thinking !== expected.effort
     || path.resolve(contract.roots.cwd) !== path.resolve(expected.cwd) || contract.roots.outputPath !== undefined) return { ok: false, error: "final-reviewer resolved model/effort/context/cwd/output=false drift" };

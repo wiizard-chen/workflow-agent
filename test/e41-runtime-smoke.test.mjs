@@ -118,6 +118,8 @@ test("E41 pane command submission is bounded and confirms the composer cleared",
   assert.match(source, /for \(let enterAttempt = 1; enterAttempt <= 2; enterAttempt \+= 1\)/);
   assert.match(source, /const deadline = Date\.now\(\) \+ 5_000/);
   assert.match(source, /pane command was not submitted after bounded Enter confirmation/);
+  assert.match(source, /failurePattern\?\.test\(text\)/);
+  assert.equal(source.includes('/(?:Warning:\\s*)?✗ \\/wf split:/'), true);
   assert.equal(calls.filter((node) => callee(node) === "sendPaneWorkflowCommand").every((node) => node.parent && ts.isAwaitExpression(node.parent)), true, "every workflow command submission must be awaited");
 });
 

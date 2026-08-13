@@ -174,12 +174,13 @@ async function sendPaneWorkflowCommand(paneId, command, repo) {
 function acceptTrust(paneId, repo) { run("herdr", ["pane", "send-keys", paneId, "enter"], repo); }
 function normalizeTerminalText(value) { return value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim(); }
 function hasTrustProjectFolderPrompt(value) { return /Trust project folder\?/.test(normalizeTerminalText(value)); }
-async function waitFor(paneId, repo, pattern, label, timeoutMs = 60_000) {
+async function waitFor(paneId, repo, pattern, label, timeoutMs = 60_000, failurePattern) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const text = paneText(paneId, repo);
     const matched = typeof pattern === "function" ? pattern(text) : pattern.test(text);
     if (matched) return text;
+    if (failurePattern?.test(text)) throw new Error(`${label} failed\n${text}`);
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
   throw new Error(`${label} timed out\n${paneText(paneId, repo, "1200")}`);
@@ -276,7 +277,7 @@ try {
   const trustBefore = (await api.getProjectPaneStatus({ cwd: worktreePath })).data;
   assert.equal(trustBefore.trust, "human-verification-required"); acceptTrust(paneId, repo); await new Promise((resolve) => setTimeout(resolve, 1500));
   await sendPaneWorkflowCommand(paneId, "/wf verify node --test test/e41-runtime.test.js", repo); commandsSent.push("/wf verify node --test test/e41-runtime.test.js"); await waitFor(paneId, repo, /pane verify command saved:node --test test\/e41-runtime\.test\.js/, "strict verify save", 30_000);
-  await sendPaneWorkflowCommand(paneId, "/wf split", repo); commandsSent.push("/wf split"); await waitFor(paneId, repo, /prepared-awaiting-go|split\/prepare\/binding complete/, "production split", 1_800_000);
+  await sendPaneWorkflowCommand(paneId, "/wf split", repo); commandsSent.push("/wf split"); await waitFor(paneId, repo, /prepared-awaiting-go|split\/prepare\/binding complete/, "production split", 1_800_000, /(?:Warning:\s*)?✗ \/wf split:/);
   const afterSplit = bd.children(repo, epicId).filter((issue) => issue.issue_type === "task"); assert.equal(afterSplit.length, 2, "split must create exactly two real tasks");
   const edges = bd.dependencyEdges(repo, afterSplit.map((issue) => issue.id)).filter((edge) => edge.dependency_type === "blocks"); assert.equal(edges.length, 1, "split must create one dependency edge");
   const context = resolveCurrentEpicPane(worktreePath); const auto = resolveAutopilotContext(repo, epicId); const splitState = readAutopilotState(auto); assert.equal(splitState?.phase, "prepared-awaiting-go");

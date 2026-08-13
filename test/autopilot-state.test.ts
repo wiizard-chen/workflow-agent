@@ -528,11 +528,12 @@ test("splitter public preflight validates actual structured request/digest and r
     const apis = (resolved: any) => ({ resolveCurrentSubagentCapabilityCeiling: () => capabilityCeiling, resolveSubagentLaunchContract: async (value: any) => { converted = value; return { ok: true, contract: resolved }; } });
     const expected = { agentFile: source, cwd, model: "provider/model", effort: "high", trustedRuntimeExtensions: [runtimeExtension] };
     assert.deepEqual(await validateSplitterCapabilityPreflight(input, ctx, expected, apis(contract())), { ok: true, baseLaunchContractDigest: "d".repeat(64) });
+    assert.deepEqual(await validateSplitterCapabilityPreflight(input, ctx, expected, apis(contract({ agent: { source: "package", filePath: source } }))), { ok: true, baseLaunchContractDigest: "d".repeat(64) });
     assert.equal(converted.output, false); assert.deepEqual(converted.outputSchema, input.result.schema); assert.equal(converted.artifacts, true); assert.equal(converted.runId, input.requestId);
     for (const [name, drift] of [
       ["intercom", { tools: { ...contract().tools, effectiveAllowlist: [...SPLITTER_TOOLS, "structured_output", "intercom"] } }],
       ["contact", { tools: { ...contract().tools, internalTools: ["structured_output", "contact_supervisor"] } }],
-      ["extensions", { tools: { ...contract().tools, runtimeExtensions: ["evil.ts"] } }], ["source", { agent: { source: "package", filePath: source } }],
+      ["extensions", { tools: { ...contract().tools, runtimeExtensions: ["evil.ts"] } }], ["source", { agent: { source: "user", filePath: source } }], ["source-path", { agent: { source: "package", filePath: `${source}.wrong` } }],
       ["model", { model: "wrong" }], ["effort", { thinking: "low" }], ["context", { context: "fork" }], ["output", { roots: { cwd, outputPath: "/tmp/forbidden" } }],
       ["digest", { launchContractDigest: "missing" }],
     ] as const) assert.equal((await validateSplitterCapabilityPreflight(input, ctx, expected, apis(contract(drift)))).ok, false, name);

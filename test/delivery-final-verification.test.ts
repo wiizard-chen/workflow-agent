@@ -381,6 +381,10 @@ test("final reviewer public preflight validates the actual structured request co
     const apis = { resolveCurrentSubagentCapabilityCeiling: () => ceiling, resolveSubagentLaunchContract: async (value: any) => { converted = value; return { ok: true, contract }; } };
     const expected = { agentFile, cwd, model: "provider/model", effort: "high", trustedRuntimeExtensions: [runtime] };
     const result = await validateFinalReviewerBasePreflight(input, ctx, expected, apis); assert.equal(result.ok, true); if (result.ok) { assert.equal(result.baseLaunchContractDigest, "a".repeat(64)); assert.match(result.basePreflightProjectionDigest, /^[0-9a-f]{64}$/); }
+    const packageResult = await validateFinalReviewerBasePreflight(input, ctx, expected, { ...apis, resolveSubagentLaunchContract: async (value: any) => { converted = value; return { ok: true, contract: { ...contract, agent: { source: "package", filePath: agentFile } } }; } });
+    assert.equal(packageResult.ok, true, packageResult.ok ? undefined : packageResult.error);
+    assert.equal((await validateFinalReviewerBasePreflight(input, ctx, expected, { ...apis, resolveSubagentLaunchContract: async () => ({ ok: true, contract: { ...contract, agent: { source: "user", filePath: agentFile } } }) })).ok, false);
+    assert.equal((await validateFinalReviewerBasePreflight(input, ctx, expected, { ...apis, resolveSubagentLaunchContract: async () => ({ ok: true, contract: { ...contract, agent: { source: "package", filePath: `${agentFile}.wrong` } } }) })).ok, false);
     assert.equal(converted.output, false); assert.deepEqual(converted.outputSchema, input.result.schema);
     assert.equal((await validateFinalReviewerBasePreflight({ ...input, context: "fork" }, ctx, expected, apis)).ok, false);
   } finally { clearFinalReviewerCapabilityCeiling(sessionId); }
