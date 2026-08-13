@@ -16,6 +16,7 @@ export interface DelegationRequest {
   toolBudget?: { soft?: number; hard: number; block?: string[] | "*" };
   skill?: string | string[] | boolean;
   artifacts?: boolean;
+  mission?: false;
   result: { kind: "text" } | { kind: "structured"; schema: Record<string, unknown> };
 }
 

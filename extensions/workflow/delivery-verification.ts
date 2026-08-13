@@ -311,7 +311,7 @@ function validateResponseProvenance(receipt: DelegationReceipt, request: Delegat
 function buildPrompt(args: { runId: string; prdPath: string; verifyPath: string; diffPath: string; criteria: string[]; prdSha: string; verifySha: string; diffSha: string; reviewedHead: string }): string {
   return [
     `[${V2_FINAL_REVIEW_CONTRACT_MARKER}]`,
-    "This is a fresh read-only V2 foreground final review. Return the strict structured response directly; do not write or rely on any output file.",
+    "This is a fresh read-only V2 foreground final review. Return the strict structured response directly; do not write or rely on any output file. The extension submitted this leaf with artifacts:false and mission:false; do not create or attach durable controller metadata.",
     `runId: ${args.runId}`, `reviewedHead: ${args.reviewedHead}`,
     `canonicalPrd: ${args.prdPath}`, `prdSha256: ${args.prdSha}`,
     `deliveryVerifyEnvelope: ${args.verifyPath}`, `verifySha256: ${args.verifySha}`,
@@ -326,7 +326,7 @@ function buildRequest(runId: string, input: FinalStageInput, role: RoleConfig, t
   return {
     requestId: runId, ownerRunId: input.controllerAttemptId, nodeId: `final-review:${input.epicId}:${runId}`,
     agent: FINAL_REVIEWER, task, context: "fresh", cwd, model: role.model, thinking: role.effort,
-    timeoutMs: REVIEW_TIMEOUT_MS, artifacts: false, result: { kind: "structured", schema: reviewSchema() },
+    timeoutMs: REVIEW_TIMEOUT_MS, artifacts: false, mission: false, result: { kind: "structured", schema: reviewSchema() },
   };
 }
 function transientKind(status: string): TransientFailureKind {

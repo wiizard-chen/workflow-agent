@@ -99,6 +99,8 @@ function fixture() {
     id: () => `run-${++ids}`, now: () => `2026-01-01T00:00:${String(ids).padStart(2, "0")}.000Z`,
     delegate: async (_events: unknown, _api: unknown, request: any) => {
       reviewCalls++;
+      assert.equal(request.artifacts, false);
+      assert.equal(request.mission, false);
       return { started: { requestId: request.requestId, ownerRunId: request.ownerRunId, nodeId: request.nodeId }, updates: [], response: {
         requestId: request.requestId, ownerRunId: request.ownerRunId, nodeId: request.nodeId, status: "completed", runId: `child-${reviewCalls}`,
         agent: "pi-workflow.final-reviewer", model: "provider/final:high", thinking: "high", launchContractDigest: "b".repeat(64),
@@ -398,7 +400,7 @@ test("final reviewer public preflight validates the actual structured request co
   try {
     const registry = (globalThis as any)[Symbol.for("pi-subagents.capability-ceiling.v1")] as Map<string, Map<symbol, any>>;
     const ceiling = [...registry.get(sessionId)!.values()][0].ceiling; const agentFile = path.resolve(new URL("../.pi/agents/final-reviewer.md", import.meta.url).pathname); const cwd = path.resolve("/tmp/final-review-preflight");
-    const input = { requestId: "r", ownerRunId: "o", nodeId: "n", agent: "pi-workflow.final-reviewer", task: "review", context: "fresh", cwd, model: "provider/model", thinking: "high", timeoutMs: 1000, artifacts: false, result: { kind: "structured", schema: { type: "object" } } };
+    const input = { requestId: "r", ownerRunId: "o", nodeId: "n", agent: "pi-workflow.final-reviewer", task: "review", context: "fresh", cwd, model: "provider/model", thinking: "high", timeoutMs: 1000, artifacts: false, mission: false, result: { kind: "structured", schema: { type: "object" } } };
     let converted: any; const runtime = "/pinned/runtime.ts";
     const contract = { runId: "r", launchContractDigest: "a".repeat(64), agent: { source: "project", filePath: agentFile }, context: "fresh", model: "provider/model", thinking: "high", roots: { cwd }, tools: { effectiveAllowlist: ["read", "grep", "find", "ls", "structured_output"], internalTools: ["structured_output"], configuredExtensions: [], runtimeExtensions: [runtime], toolExtensionPaths: [], effectiveMcpTools: [], disableAmbientExtensions: true, capabilityAudit: { effectiveTools: ["read", "grep", "find", "ls", "structured_output"], extensionsDenied: true } } };
     const apis = { resolveCurrentSubagentCapabilityCeiling: () => ceiling, resolveSubagentLaunchContract: async (value: any) => { converted = value; return { ok: true, contract }; } };
@@ -409,6 +411,9 @@ test("final reviewer public preflight validates the actual structured request co
     assert.equal((await validateFinalReviewerBasePreflight(input, ctx, expected, { ...apis, resolveSubagentLaunchContract: async () => ({ ok: true, contract: { ...contract, agent: { source: "user", filePath: agentFile } } }) })).ok, false);
     assert.equal((await validateFinalReviewerBasePreflight(input, ctx, expected, { ...apis, resolveSubagentLaunchContract: async () => ({ ok: true, contract: { ...contract, agent: { source: "package", filePath: `${agentFile}.wrong` } } }) })).ok, false);
     assert.equal(converted.output, false); assert.deepEqual(converted.outputSchema, input.result.schema);
+    assert.equal(input.mission, false);
+    assert.equal((await validateFinalReviewerBasePreflight({ ...input, mission: undefined }, ctx, expected, apis)).ok, false);
+    assert.equal((await validateFinalReviewerBasePreflight({ ...input, mission: true }, ctx, expected, apis)).ok, false);
     assert.equal((await validateFinalReviewerBasePreflight({ ...input, context: "fork" }, ctx, expected, apis)).ok, false);
   } finally { clearFinalReviewerCapabilityCeiling(sessionId); }
 });
@@ -461,17 +466,28 @@ test("final reviewer boundary rejects regular and symlink refinement overlays", 
 });
 
 test("delivery final verification accepts unchanged untracked metadata and rejects metadata mutation", async () => {
-  const f = fixture();
+  const clean = fixture();
   try {
-    const meta = path.join(f.pane.worktreePath, ".pi-subagents", "runtime", "pane.json"); fs.mkdirSync(path.dirname(meta), { recursive: true }); fs.writeFileSync(meta, "stable\n");
-    const pass = await runDeliveryFinalVerification(f.context, f.state, f.input, events, f.deps); assert.equal(pass.kind, "complete-awaiting-close", pass.reason);
-  } finally { cleanup(f); }
-  const changed = fixture();
-  try {
-    const meta = path.join(changed.pane.worktreePath, ".pi-subagents", "runtime", "pane.json"); fs.mkdirSync(path.dirname(meta), { recursive: true }); fs.writeFileSync(meta, "stable\n");
-    changed.deps.execute = async () => { fs.writeFileSync(meta, "changed\n"); return executionResult(changed); };
-    const result = await runDeliveryFinalVerification(changed.context, changed.state, changed.input, events, changed.deps); assert.equal(result.kind, "awaiting-human"); assert.match(result.reason ?? "", /metadata|mutated/i);
-  } finally { cleanup(changed); }
+    const meta = path.join(clean.pane.worktreePath, ".pi-subagents", "runtime", "pane.json"); fs.mkdirSync(path.dirname(meta), { recursive: true }); fs.writeFileSync(meta, "stable\n");
+    const before = fs.readFileSync(meta);
+    const pass = await runDeliveryFinalVerification(clean.context, clean.state, clean.input, events, clean.deps); assert.equal(pass.kind, "complete-awaiting-close", pass.reason);
+    assert.deepEqual(fs.readFileSync(meta), before);
+    assert.equal(fs.existsSync(path.join(clean.pane.worktreePath, ".pi-subagents", "missions")), false);
+  } finally { cleanup(clean); }
+  for (const mode of ["changed", "added", "removed"] as const) {
+    const changed = fixture();
+    try {
+      const meta = path.join(changed.pane.worktreePath, ".pi-subagents", "runtime", "pane.json"); fs.mkdirSync(path.dirname(meta), { recursive: true }); fs.writeFileSync(meta, "stable\n");
+      const baseDelegate = changed.deps.delegate;
+      changed.deps.delegate = async (...args: any[]) => {
+        if (mode === "changed") fs.writeFileSync(meta, "changed\n");
+        if (mode === "added") { const mission = path.join(changed.pane.worktreePath, ".pi-subagents", "missions", "automatic.json"); fs.mkdirSync(path.dirname(mission), { recursive: true }); fs.writeFileSync(mission, "{}\n"); }
+        if (mode === "removed") fs.rmSync(meta);
+        return baseDelegate(...args);
+      };
+      const result = await runDeliveryFinalVerification(changed.context, changed.state, changed.input, events, changed.deps); assert.equal(result.kind, "awaiting-human"); assert.match(result.reason ?? "", /metadata|mutated/i);
+    } finally { cleanup(changed); }
+  }
 });
 
 test("delivery final verification rejects same-HEAD detach and alternate branch", async () => {

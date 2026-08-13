@@ -68,7 +68,7 @@ build 模式时 manager-prompt.md 会注入 active profile 名和每个角色的
 
 ## 前置
 
-- `pi`(v0.81+,`@earendil-works/pi-coding-agent`)、`pi-subagents` A2 fork exact pin `70a141cb32279659c2ea2682f6f0063b085cfa2d`（`git:github.com/wiizard-chen/pi-subagents@70a141cb32279659c2ea2682f6f0063b085cfa2d`，提供 `subagent`、capability-ceiling、preflight 与 public project-pane API）、`bd`/`beads`(v1.1.0+)、`git` 已安装。`scripts/setup.sh` 会移除旧的浮动 `npm:pi-subagents`，避免两个 package 实例同时注册工具。
+- `pi`(v0.81+,`@earendil-works/pi-coding-agent`)、`pi-subagents` A2 fork exact pin `e51eed7c2d2c69e38b03ef95423dc321b5034b5b`（`git:github.com/wiizard-chen/pi-subagents@e51eed7c2d2c69e38b03ef95423dc321b5034b5b`，在原 public project-pane API pin 上新增 public structured delegation 的精确 `mission:false` 临时执行契约；同时提供 `subagent`、capability-ceiling、preflight 与 project-pane API）、`bd`/`beads`(v1.1.0+)、`git` 已安装。`scripts/setup.sh` 会移除旧的浮动 `npm:pi-subagents`，避免两个 package 实例同时注册工具。
   ```bash
   brew install beads          # 安装 bd v1.1.0
   ```
@@ -178,7 +178,7 @@ E40 仍是 **manual recovery/debug path**，以下历史顺序继续证明四个
 
 默认 worktree 位于主仓库同级的 `.wf/<repo>/<epicId>`，branch 固定为 `epic/<epicId>`；测试可用 `WF_EPIC_WORKTREE_ROOT` 覆盖根目录。`/wf next` 通过 `pi-subagents/delegation` public structured events 启动一个 fresh dev；SPIKE-4 是 E40 之后的可选实验且当前仍未通过/未授权，因此不使用 `workflowScript`、fanout 或 managed task worktree。dev 不 stage/commit/reset/clean；成功响应由 workflow 使用独立临时 index 捕获 tracked/untracked/deletion/binary plain patch，随后按 `git apply --check` → `git apply --index` → `git diff --cached --check` → `wf task <taskId> (run=<runId>)` commit 集成。失败/中断在 capture 前保留 dev 现场并标记 `partial-cleanup`；capture 已成功后的 apply/check/commit 失败保留 patch/capture manifest 与当时的真实 index/worktree 现场并标记 `integration-failed`。两类失败都不会自动 reset/clean、next、resume 或 retry。
 
-当前版本门固定为 Pi `0.84.1`、Herdr `0.8.0` 与 exact fork commit `70a141cb32279659c2ea2682f6f0063b085cfa2d`；任一漂移都会 fail closed，需先重跑 SPIKE-3。可运行 `npm run test:e41-static` 检查 E41 静态策略，`npm run smoke:e41-runtime` 重放真实 build → Trust → strict verify → production split → one-go → delivery final verify/reviewer → complete-awaiting-close；也可运行 `npm run smoke:e17-runtime`、`npm run smoke:e31-runtime` 与 `npm run smoke:e40-runtime`。永久结果见 `docs/v2/E17_PROJECT_PANES_RECEIPT.md`、`docs/v2/E31_MANUAL_TASK_EXECUTION_RECEIPT.md`、`docs/v2/E40_LOCAL_PRD_E2E_RECEIPT.md` 与 `docs/v2/E41_SUPERVISED_AUTOPILOT_RECEIPT.md`。
+当前版本门固定为 Pi `0.84.1`、Herdr `0.8.0` 与 exact fork commit `e51eed7c2d2c69e38b03ef95423dc321b5034b5b`；该 commit 继承 public project-pane API v1 并为 structured delegation 增加 exact `mission:false`，使只读 final reviewer 不创建 project-local durable mission。任一漂移都会 fail closed，需先重跑 SPIKE-3。可运行 `npm run test:e41-static` 检查 E41 静态策略，`npm run smoke:e41-runtime` 重放真实 build → Trust → strict verify → production split → one-go → delivery final verify/reviewer → complete-awaiting-close；也可运行 `npm run smoke:e17-runtime`、`npm run smoke:e31-runtime` 与 `npm run smoke:e40-runtime`。永久结果见 `docs/v2/E17_PROJECT_PANES_RECEIPT.md`、`docs/v2/E31_MANUAL_TASK_EXECUTION_RECEIPT.md`、`docs/v2/E40_LOCAL_PRD_E2E_RECEIPT.md` 与 `docs/v2/E41_SUPERVISED_AUTOPILOT_RECEIPT.md`。
 
 ## 经理 prompt(可编辑)
 

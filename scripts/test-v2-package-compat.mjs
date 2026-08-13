@@ -29,7 +29,7 @@ import { pathToFileURL } from "node:url";
 
 const MODES = new Set(["local-source", "clone-parity", "pi-git-install"]);
 const EXPECTED_AGENTS = ["dev", "reviewer"];
-const PI_SUBAGENTS_PIN = "70a141cb32279659c2ea2682f6f0063b085cfa2d";
+const PI_SUBAGENTS_PIN = "e51eed7c2d2c69e38b03ef95423dc321b5034b5b";
 const PI_SUBAGENTS_SOURCE = `git:github.com/wiizard-chen/pi-subagents@${PI_SUBAGENTS_PIN}`;
 // This is the complete user-owned Pi state relevant to this harness. Sessions
 // are deliberately fingerprinted too: no-session must not be a claim made from

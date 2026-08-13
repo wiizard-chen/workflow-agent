@@ -402,11 +402,11 @@ export async function validateFinalReviewerBasePreflight(
     return { ok: false, error: "final-reviewer dedicated capability ceiling 未生效" };
   }
   const keys = Object.keys(input ?? {}).sort();
-  const allowed = ["agent", "artifacts", "context", "cwd", "model", "nodeId", "ownerRunId", "requestId", "result", "task", "thinking", "timeoutMs"].sort();
+  const allowed = ["agent", "artifacts", "context", "cwd", "mission", "model", "nodeId", "ownerRunId", "requestId", "result", "task", "thinking", "timeoutMs"].sort();
   const schema = input?.result?.kind === "structured" && input.result.schema && typeof input.result.schema === "object" && !Array.isArray(input.result.schema) ? input.result.schema : undefined;
   if (JSON.stringify(keys) !== JSON.stringify(allowed) || input?.agent !== "pi-workflow.final-reviewer" || input?.context !== "fresh"
     || path.resolve(String(input?.cwd || "")) !== path.resolve(expected.cwd) || input?.model !== expected.model || input?.thinking !== expected.effort
-    || input?.artifacts !== false || !schema || typeof input?.task !== "string" || !input.task || typeof input?.requestId !== "string" || !input.requestId
+    || input?.artifacts !== false || input?.mission !== false || !schema || typeof input?.task !== "string" || !input.task || typeof input?.requestId !== "string" || !input.requestId
     || typeof input?.ownerRunId !== "string" || !input.ownerRunId || typeof input?.nodeId !== "string" || !input.nodeId
     || !Number.isFinite(input?.timeoutMs) || input.timeoutMs <= 0) return { ok: false, error: "final-reviewer actual DelegationRequest envelope drift" };
   const result = await resolveSubagentLaunchContract({ agent: input.agent, cwd: input.cwd, task: input.task, context: input.context, output: false,

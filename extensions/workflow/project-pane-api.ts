@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const REQUIRED_PROJECT_PANES_API_VERSION = 1;
-export const PINNED_PI_SUBAGENTS_COMMIT = "70a141cb32279659c2ea2682f6f0063b085cfa2d";
+export const PINNED_PI_SUBAGENTS_COMMIT = "e51eed7c2d2c69e38b03ef95423dc321b5034b5b";
 export const PINNED_PI_SUBAGENTS_SOURCE = `git:github.com/wiizard-chen/pi-subagents@${PINNED_PI_SUBAGENTS_COMMIT}`;
 
 export type PaneApiResult<T> = { ok: true; data: T } | { ok: false; error: { code: string; message: string; details?: unknown } };

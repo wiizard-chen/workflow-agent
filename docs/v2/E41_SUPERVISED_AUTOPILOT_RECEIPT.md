@@ -9,6 +9,7 @@ This receipt is the durable structure for E41.6. It must only be marked PASS aft
 - Flow: `/wf build <epicId>` → human Trust → `/wf verify node --test <explicit tracked test>` → `/wf split` → exactly one `/wf go` → serial dev/integration/review → delivery-bound final verify/final reviewer → `complete-awaiting-close` → explicit close.
 - The fixture may directly create only its epic. Tasks and dependencies must come from the production pane-side splitter; the smoke must not call `materializeProductionSplit` or `prepareDelivery` directly.
 - Main remains unchanged; one writer is active at a time; no automatic close, merge, push, release, retry, resume, or background queue.
+- The final-review request is explicitly ephemeral: the exact public structured delegation envelope binds both `artifacts:false` and `mission:false`, so the pinned runtime cannot auto-create `.pi-subagents/missions/**`; the unchanged full metadata snapshot remains the postflight authority.
 - The pane-open snapshot must be captured before cleanup and cleanup must be explicit.
 
 ## Immutable runtime sample (populate after live pass)
@@ -22,7 +23,7 @@ This receipt is the durable structure for E41.6. It must only be marked PASS aft
     "pi": "<actual>",
     "herdr": "<actual>",
     "piSubagentsPackage": "<actual>",
-    "piSubagentsCommit": "70a141cb32279659c2ea2682f6f0063b085cfa2d",
+    "piSubagentsCommit": "e51eed7c2d2c69e38b03ef95423dc321b5034b5b",
     "projectPanesApi": "<actual>"
   },
   "fixture": { "epicId": "<id>", "branch": "<branch>", "prdSha256": "<sha256>" },
@@ -49,4 +50,4 @@ Required deterministic commands include `npm run test:e41-static`, `npm run test
 
 ## Residual constraints
 
-macOS `sandbox-exec` is required for final verification; the receipt is tied to the fixed Pi/Herdr/fork tuple and local single-user `maxParallelTasks=1`. E41 remains foreground and visible, never a daemon/background scheduler. It does not alter target V2 authority, migration, GitHub, release, or workflowd design, and does not include E42 PRD revision.
+macOS `sandbox-exec` is required for final verification; the receipt is tied to Pi `0.84.1`, Herdr `0.8.0`, and fork commit `e51eed7c2d2c69e38b03ef95423dc321b5034b5b`. That fork commit is a direct descendant of the historical project-pane pin and adds only the public structured-delegation `mission:false` contract plus its tests. The product remains local single-user `maxParallelTasks=1`. E41 remains foreground and visible, never a daemon/background scheduler. It does not alter target V2 authority, migration, GitHub, release, or workflowd design, and does not include E42 PRD revision.
