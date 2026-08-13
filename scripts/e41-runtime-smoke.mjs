@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { cmdPaneBuild, cmdPaneClose, cmdPaneStatus } from "../extensions/workflow/commands/panes.ts";
 import { cmdPaneSplit } from "../extensions/workflow/commands/autopilot-split.ts";
 import { cmdWfGo } from "../extensions/workflow/commands/autopilot.ts";
@@ -18,10 +19,41 @@ import * as bd from "../extensions/bd.ts";
 
 if (process.env.HERDR_ENV !== "1" || !process.env.HERDR_PANE_ID) throw new Error("E41 runtime smoke must run inside a visible Herdr pane");
 
-function run(command, args, cwd, allowFailure = false) {
-  const result = spawnSync(command, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 128 * 1024 * 1024 });
+function run(command, args, cwd, allowFailure = false, env = process.env) {
+  const result = spawnSync(command, args, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 128 * 1024 * 1024 });
   if (!allowFailure && result.status !== 0) throw new Error(`${command} ${args.join(" ")} failed: ${result.stderr || result.stdout || result.error?.message || result.status}`);
   return { status: result.status ?? 1, stdout: result.stdout || "", stderr: result.stderr || "" };
+}
+function configureIsolatedPiHome(root, sourceRoot) {
+  const agentHome = path.join(root, "pi-agent");
+  const sessionDir = path.join(agentHome, "sessions");
+  const sourceCheckout = path.join(sourceRoot, ".pi", "git", "github.com", "wiizard-chen", "pi-subagents");
+  const piSubagentsRoot = path.join(agentHome, "git", "github.com", "wiizard-chen", "pi-subagents");
+  fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+  assert.equal(run("git", ["-C", sourceCheckout, "rev-parse", "HEAD"], sourceRoot).stdout.trim(), PINNED_PI_SUBAGENTS_COMMIT);
+  fs.mkdirSync(path.dirname(piSubagentsRoot), { recursive: true, mode: 0o700 });
+  fs.cpSync(sourceCheckout, piSubagentsRoot, { recursive: true, errorOnExist: true });
+  const userAgentHome = path.join(os.homedir(), ".pi", "agent");
+  for (const file of ["models.json", "auth.json"]) {
+    const source = path.join(userAgentHome, file);
+    if (fs.existsSync(source)) fs.copyFileSync(source, path.join(agentHome, file), fs.constants.COPYFILE_EXCL);
+  }
+  const settings = {
+    packages: [sourceRoot, `git:github.com/wiizard-chen/pi-subagents@${PINNED_PI_SUBAGENTS_COMMIT}`],
+    defaultProvider: "codex2api",
+    defaultModel: "gpt-5.6-sol",
+    defaultThinkingLevel: "xhigh",
+  };
+  fs.writeFileSync(path.join(agentHome, "settings.json"), `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600 });
+  return { agentHome, sessionDir, piSubagentsRoot, settings };
+}
+function assertIsolatedPiProvenance(pi, cwd, isolated, sourceRoot) {
+  const env = { ...process.env, PI_CODING_AGENT_DIR: isolated.agentHome, PI_CODING_AGENT_SESSION_DIR: isolated.sessionDir, WF_PI_SUBAGENTS_ROOT: isolated.piSubagentsRoot };
+  const listed = run(pi, ["list"], cwd, false, env).stdout;
+  assert.match(listed, new RegExp(sourceRoot.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&")));
+  assert.match(listed, new RegExp(isolated.piSubagentsRoot.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&")));
+  assert.doesNotMatch(listed, /workflow-agent-e17-visible-panes|pi-agent\/settings\.json/);
+  return listed;
 }
 function jsonFrom(output) { const start = output.search(/[\[{]/); if (start < 0) throw new Error(`No JSON in output: ${output}`); const value = JSON.parse(output.slice(start)); return Array.isArray(value) ? value[0] : value; }
 function sha256File(file) { return createHash("sha256").update(fs.readFileSync(file)).digest("hex"); }
@@ -75,17 +107,27 @@ assert.equal(typeof cmdPaneSplit, "function");
 assert.equal(typeof cmdWfGo, "function");
 
 const globalPi = path.join(path.dirname(process.execPath), process.platform === "win32" ? "pi.exe" : "pi");
+const sourceRoot = fs.realpathSync(path.join(path.dirname(fileURLToPath(import.meta.url)), ".."));
 const oldPiBinary = process.env.PI_SUBAGENT_PI_BINARY;
 const oldPiRuntime = process.env.WF_PI_RUNTIME_VERSION;
+const oldPiAgentHome = process.env.PI_CODING_AGENT_DIR;
+const oldPiSessionDir = process.env.PI_CODING_AGENT_SESSION_DIR;
+const oldPiSubagentsRoot = process.env.WF_PI_SUBAGENTS_ROOT;
 process.env.PI_SUBAGENT_PI_BINARY = globalPi;
 process.env.WF_PI_RUNTIME_VERSION = run(globalPi, ["--version"], process.cwd()).stdout.trim();
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wf-e41-runtime-smoke-")));
+const isolatedPi = configureIsolatedPiHome(root, sourceRoot);
+process.env.PI_CODING_AGENT_DIR = isolatedPi.agentHome;
+process.env.PI_CODING_AGENT_SESSION_DIR = isolatedPi.sessionDir;
+process.env.WF_PI_SUBAGENTS_ROOT = isolatedPi.piSubagentsRoot;
 const repo = path.join(root, "repo");
 let paneId; let worktreePath; let branch; let epicId; let runtimeRoot; let worktreeBase; let receipt;
+let startupProvenance;
 const cleanup = { pane: false, worktree: false, branch: false, runtime: false, worktreeBase: false, root: false };
 const commandsSent = [];
 try {
   fs.mkdirSync(repo); run("git", ["init", "-b", "main"], repo); run("git", ["config", "user.name", "WF E41 Smoke"], repo); run("git", ["config", "user.email", "wf-e41-smoke@example.invalid"], repo);
+  startupProvenance = assertIsolatedPiProvenance(globalPi, repo, isolatedPi, sourceRoot);
   fs.mkdirSync(path.join(repo, "src"), { recursive: true }); fs.mkdirSync(path.join(repo, "test"), { recursive: true });
   fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "wf-e41-smoke-fixture", private: true, type: "module" }, null, 2) + "\n");
   fs.writeFileSync(path.join(repo, "src", "math.js"), "export function add(a, b) { return a + b; }\n");
@@ -129,7 +171,7 @@ try {
   const stateFile = exactFile(auto.statePath); const prdFile = exactFile(prdPath); runtimeRoot = context.runsRoot;
   const delivery = state.deliveryManifestPath ? readDeliveryManifestSnapshot(state.deliveryManifestPath) : undefined;
   const bindingReceipt = state.deliveryBindingPath ? readDeliveryBinding(state.deliveryBindingPath) : undefined;
-  receipt = { ok: true, versions: { pi: process.env.WF_PI_RUNTIME_VERSION, herdr: run("herdr", ["--version"], repo).stdout.trim(), piSubagentsCommit: PINNED_PI_SUBAGENTS_COMMIT, projectPanesApi: api.PROJECT_PANES_API_VERSION }, epicId, paneId, branch, worktreePath, main: { before: mainBefore, after: mainAfter, unchanged: true }, planning: { state: stateFile, prd: prdFile, phase: "planning-awaiting-split" }, trust: { promptObserved: true, before: trustBefore.trust, extensionInferred: false }, verify: { command: "node --test test/e41-runtime.test.js" }, split: { taskIds: afterSplit.map((issue) => issue.id), dependencyCount: edges.length }, delivery: { manifest: delivery?.sha256, binding: bindingReceipt?.sha256, closed: 2 }, commandsSent, goCount: 1, nextCount: 0, reviewCount: 0, continueCount: 0, completion: { phase: state.phase, paneOpenBeforeCleanup: true, finalEvidence: state.finalEvidence }, cleanup: { automaticClose: false, merge: false, push: false, release: false } };
+  receipt = { ok: true, versions: { pi: process.env.WF_PI_RUNTIME_VERSION, herdr: run("herdr", ["--version"], repo).stdout.trim(), piSubagentsCommit: PINNED_PI_SUBAGENTS_COMMIT, projectPanesApi: api.PROJECT_PANES_API_VERSION }, sourceProvenance: { sourceRoot, workflowPackage: sourceRoot, isolatedAgentHome: isolatedPi.agentHome, piSubagentsRoot: isolatedPi.piSubagentsRoot, settingsPackages: isolatedPi.settings.packages, startupPackageList: startupProvenance, staleGlobalRejected: true }, epicId, paneId, branch, worktreePath, main: { before: mainBefore, after: mainAfter, unchanged: true }, planning: { state: stateFile, prd: prdFile, phase: "planning-awaiting-split" }, trust: { promptObserved: true, before: trustBefore.trust, extensionInferred: false }, verify: { command: "node --test test/e41-runtime.test.js" }, split: { taskIds: afterSplit.map((issue) => issue.id), dependencyCount: edges.length }, delivery: { manifest: delivery?.sha256, binding: bindingReceipt?.sha256, closed: 2 }, commandsSent, goCount: 1, nextCount: 0, reviewCount: 0, continueCount: 0, completion: { phase: state.phase, paneOpenBeforeCleanup: true, finalEvidence: state.finalEvidence }, cleanup: { automaticClose: false, merge: false, push: false, release: false } };
   const closed = await cmdPaneClose({ cwd: repo, ui: { notify() {} } }, epicId); assert.equal(closed[0]?.ok, true, closed[0]?.error); cleanup.pane = true;
 } catch (error) { if (paneId && fs.existsSync(repo)) console.error(`--- E41 pane output ---\n${paneText(paneId, repo, "1400")}\n--- end E41 pane output ---`); throw error; }
 finally {
@@ -141,6 +183,9 @@ finally {
   fs.rmSync(root, { recursive: true, force: true }); cleanup.root = !fs.existsSync(root);
   if (oldPiBinary === undefined) delete process.env.PI_SUBAGENT_PI_BINARY; else process.env.PI_SUBAGENT_PI_BINARY = oldPiBinary;
   if (oldPiRuntime === undefined) delete process.env.WF_PI_RUNTIME_VERSION; else process.env.WF_PI_RUNTIME_VERSION = oldPiRuntime;
+  if (oldPiAgentHome === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldPiAgentHome;
+  if (oldPiSessionDir === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR; else process.env.PI_CODING_AGENT_SESSION_DIR = oldPiSessionDir;
+  if (oldPiSubagentsRoot === undefined) delete process.env.WF_PI_SUBAGENTS_ROOT; else process.env.WF_PI_SUBAGENTS_ROOT = oldPiSubagentsRoot;
   if (!Object.values(cleanup).every(Boolean)) { console.error(JSON.stringify({ cleanup })); process.exitCode = 1; }
 }
 if (receipt) { receipt.cleanup = cleanup; console.log(JSON.stringify(receipt, null, 2)); }

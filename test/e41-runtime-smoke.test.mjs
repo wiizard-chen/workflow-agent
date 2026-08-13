@@ -43,15 +43,25 @@ test("E41 smoke is fail-closed against bypasses and unsafe automation", () => {
   for (const helper of ["materializeProductionSplit", "prepareDelivery"]) assert.equal(source.includes(helper), false, `forbidden bypass: ${helper}`);
   assert.equal(callsNamed("spawn").length, 0, "only checked spawnSync run funnel is allowed");
   assert.equal(callsNamed("spawnSync").length, 1, "process execution must flow through run");
-  assert.match(source, /function run\(command, args, cwd, allowFailure = false\)/);
+  assert.match(source, /function run\(command, args, cwd, allowFailure = false/);
   assert.match(source, /function acceptTrust\(paneId, repo\)/);
   assert.match(source, /human-verification-required/);
   assert.match(source, /extensionInferred: false/);
 });
 
+test("E41 smoke binds every pane Pi launch to an isolated source-provenance home", () => {
+  assert.match(source, /PI_CODING_AGENT_DIR/);
+  assert.match(source, /configureIsolatedPiHome/);
+  assert.match(source, /packages: \[sourceRoot, `git:github\.com\/wiizard-chen\/pi-subagents@\$\{PINNED_PI_SUBAGENTS_COMMIT\}`\]/);
+  assert.match(source, /workflow-agent-e17-visible-panes/);
+  assert.match(source, /staleGlobalRejected: true/);
+  assert.match(source, /PI_CODING_AGENT_SESSION_DIR/);
+  assert.doesNotMatch(source, /--approve|approve: true/);
+});
+
 test("E41 smoke proves planning, prepared, completion, graph, evidence, and open-pane guards", () => {
   for (const phrase of ["planning-awaiting-split", "prepared-awaiting-go", "complete-awaiting-close", "exactly two real tasks", "one dependency edge", "pane must remain open before explicit cleanup", "mainAfter, mainBefore", "finalEvidence", "cleanTree(worktreePath)"]) {
-    assert.match(source, new RegExp(phrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), `missing runtime assertion: ${phrase}`);
+    assert.equal(source.includes(phrase), true, `missing runtime assertion: ${phrase}`);
   }
 });
 
