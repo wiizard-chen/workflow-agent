@@ -209,8 +209,8 @@ export async function delegateForeground(
         }
         const emittedRequest = structuredClone(canonicalRequest);
         const resolver = api.resolveSubagentLaunchContract;
-        const bindLaunchProof = api.bindResolvedSubagentDelegationLaunchProof;
-        if (typeof resolver !== "function" || typeof bindLaunchProof !== "function") {
+        const createLaunchBridge = api.createResolvedSubagentDelegationBridge;
+        if (typeof resolver !== "function" || typeof createLaunchBridge !== "function") {
           throw new Error("Delegation API is missing request-bound launch proof support");
         }
         const capabilityCeiling = typeof api.resolveCurrentSubagentCapabilityCeiling === "function"
@@ -228,7 +228,8 @@ export async function delegateForeground(
         const preflight = await resolver(preflightInput);
         if (settled || options.signal?.aborted) return;
         if (!preflight?.ok) throw new Error(`Delegation request-bound launch preflight failed:${preflight?.message ?? "unknown"}`);
-        bindLaunchProof(emittedRequest, preflight.contract, preflightInput);
+        const launchBridge = createLaunchBridge(emittedRequest, preflight.contract, preflightInput);
+        Object.defineProperty(emittedRequest, "__piSubagentsDelegationBridge", { value: launchBridge, enumerable: false });
         if (settled || options.signal?.aborted) return;
         requestEmitted = true;
         events.emit(api.SUBAGENT_DELEGATION_REQUEST_EVENT, emittedRequest);

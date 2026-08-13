@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const REQUIRED_PROJECT_PANES_API_VERSION = 1;
-export const PINNED_PI_SUBAGENTS_COMMIT = "3f5e27b513add6b3f6d70ca435d908531ed6dcdc";
+export const PINNED_PI_SUBAGENTS_COMMIT = "fa67ee96ffa480126559fc7ffce3dffdf76bc707";
 export const PINNED_PI_SUBAGENTS_SOURCE = `git:github.com/wiizard-chen/pi-subagents@${PINNED_PI_SUBAGENTS_COMMIT}`;
 
 export type PaneApiResult<T> = { ok: true; data: T } | { ok: false; error: { code: string; message: string; details?: unknown } };
@@ -296,7 +296,7 @@ export interface DelegationPublicApi {
   SUBAGENT_DELEGATION_RESPONSE_EVENT: string; SUBAGENT_DELEGATION_CANCEL_EVENT: string;
   resolveSubagentLaunchContract?: (input: Record<string, unknown>) => Promise<any>;
   resolveCurrentSubagentCapabilityCeiling?: (sessionId?: string) => any;
-  bindResolvedSubagentDelegationLaunchProof?: (request: unknown, contract: unknown, input: Record<string, unknown>) => unknown;
+  createResolvedSubagentDelegationBridge?: (request: unknown, contract: unknown, input: Record<string, unknown>) => { read(request: unknown): unknown };
 }
 function asDelegationApi(value: unknown, source = PINNED_PI_SUBAGENTS_SOURCE): DelegationPublicApi {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`pi-subagents delegation module is not an object (${source})`);
@@ -313,12 +313,12 @@ export async function loadDelegationApi(options: { sourceProjectRoot?: string; a
   const delegationApi = asDelegationApi(delegation) as DelegationPublicApi;
   const preflightApi = preflight as Record<string, unknown>;
   const capabilityApi = capability as Record<string, unknown>;
-  if (typeof preflightApi.resolveSubagentLaunchContract !== "function" || typeof preflightApi.bindResolvedSubagentDelegationLaunchProof !== "function"
+  if (typeof preflightApi.resolveSubagentLaunchContract !== "function" || typeof preflightApi.createResolvedSubagentDelegationBridge !== "function"
     || typeof capabilityApi.resolveCurrentSubagentCapabilityCeiling !== "function") throw new Error(`pi-subagents delegation launch-proof APIs missing (${PINNED_PI_SUBAGENTS_SOURCE})`);
   return {
     ...delegationApi,
     resolveSubagentLaunchContract: preflightApi.resolveSubagentLaunchContract as DelegationPublicApi["resolveSubagentLaunchContract"],
-    bindResolvedSubagentDelegationLaunchProof: preflightApi.bindResolvedSubagentDelegationLaunchProof as DelegationPublicApi["bindResolvedSubagentDelegationLaunchProof"],
+    createResolvedSubagentDelegationBridge: preflightApi.createResolvedSubagentDelegationBridge as DelegationPublicApi["createResolvedSubagentDelegationBridge"],
     resolveCurrentSubagentCapabilityCeiling: capabilityApi.resolveCurrentSubagentCapabilityCeiling as DelegationPublicApi["resolveCurrentSubagentCapabilityCeiling"],
   };
 }

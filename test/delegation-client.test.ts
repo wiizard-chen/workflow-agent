@@ -14,10 +14,9 @@ const api: DelegationPublicApi = {
     ok: true,
     contract: { skills: { requested: [] }, launchContractSystemPrompt: "base prompt" },
   }),
-  bindResolvedSubagentDelegationLaunchProof: (request, contract, input) => {
-    Object.defineProperty(request as object, Symbol.for("test.launch-proof"), { value: { contract, input } });
-    return request;
-  },
+  createResolvedSubagentDelegationBridge: (_request, contract, input) => ({
+    read: () => ({ contract, input }),
+  }),
 };
 
 class Bus {
@@ -80,7 +79,8 @@ test("emits exactly one structured request and returns correlated started\/updat
   const receipt = await delegateForeground(bus as any, api, request(), { timeoutMs: 1000 });
   assert.equal(bus.emitted.filter((entry) => entry.channel === "request").length, 1);
   const emittedRequest = bus.emitted.find((entry) => entry.channel === "request")?.data as DelegationRequest;
-  const bound = (emittedRequest as any)[Symbol.for("test.launch-proof")];
+  const bridge = (emittedRequest as any).__piSubagentsDelegationBridge;
+  const bound = bridge.read(emittedRequest);
   assert.deepEqual(bound.contract, { skills: { requested: [] }, launchContractSystemPrompt: "base prompt" });
   assert.equal(bound.input.task, "task");
   assert.deepEqual(bound.input.outputSchema, { type: "object" });
