@@ -13,6 +13,7 @@ import {
 } from "./pane-execution.ts";
 import { loadDelegationApi, loadProjectPanesApi, type DelegationPublicApi, type ProjectPanesApi } from "./project-pane-api.ts";
 import { CONFIG, suggestedVerifyCommandRisk, workflowAgentConfig } from "./runtime.ts";
+import { canonicalVerifyCommand, parseVerifyCommand } from "./verify-command.ts";
 import { integrateCompletedDevRun, TaskIntegrationError, type IntegrationManifest, type TaskIntegrationResult } from "./task-integration.ts";
 import { readPaneVerifyCommand } from "./pane-config.ts";
 import {
@@ -271,6 +272,19 @@ function prepareArtifactDir(context: PaneExecutionContext, runId: string): strin
   if (fs.realpathSync(artifactDir) !== path.resolve(artifactDir)) throw new PaneTaskError("precondition", `unsafe artifact directory:${artifactDir}`);
   return artifactDir;
 }
+function validatePaneTaskVerifyCommand(context: PaneExecutionContext, command: string): string {
+  const value = command.trim();
+  if (readPaneVerifyCommand(context) !== undefined) {
+    try {
+      const canonical = canonicalVerifyCommand(parseVerifyCommand(value));
+      if (canonical !== value) throw new Error("strict E41 verify command is not canonical");
+      return canonical;
+    } catch (error) { throw new PaneTaskError("precondition", `V2 verifyCommand 不安全或未配置:${(error as Error).message}`); }
+  }
+  const verifyRisk = suggestedVerifyCommandRisk(value);
+  if (verifyRisk) throw new PaneTaskError("precondition", `V2 verifyCommand 不安全或未配置:${verifyRisk}`);
+  return value;
+}
 function writeExclusiveJson(file: string, value: unknown): void {
   writeExclusiveJsonNoFollow(file, value);
 }
@@ -424,8 +438,7 @@ export async function runPaneDevTask(input: PaneDevTaskInput, overrides: Partial
         if (input.retryFeedback.baseline !== prior.taskReviewBaseline) throw new PaneTaskError("precondition", "previous review original task baseline mismatch");
         taskReviewBaseline = prior.taskReviewBaseline;
       } else if (prior?.status === "review-failed") throw new PaneTaskError("precondition", `${taskId} review-failed repair requires exact retryFeedback`);
-      const specPath = requireSpecPath(task, context); const verifyCommand = deps.verifyCommand(context).trim(); const verifyRisk = suggestedVerifyCommandRisk(verifyCommand);
-      if (verifyRisk) throw new PaneTaskError("precondition", `V2 verifyCommand 不安全或未配置:${verifyRisk}`);
+      const specPath = requireSpecPath(task, context); const verifyCommand = validatePaneTaskVerifyCommand(context, deps.verifyCommand(context));
       const runId = deps.id(); const artifactDir = prepareArtifactDir(context, runId);
       state = createPaneRunState(context, { runId, taskId, kind: "dev", agent: DEV_AGENT, baseCommit, artifactDir, controllerAttemptId: attemptId, taskReviewBaseline,
         ...(previousReviewPath ? { previousReviewPath, previousReviewSha256 } : {}) });

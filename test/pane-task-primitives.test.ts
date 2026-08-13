@@ -10,6 +10,7 @@ import { runPaneDevTask, runPaneReviewTask, inspectPaneTaskRun, type PaneTaskDep
 import { DelegationClientError, type DelegationRequest, type DelegationReceipt } from "../extensions/workflow/delegation-client.ts";
 import { ensureEpicWorktree } from "../extensions/workflow/epic-worktrees.ts";
 import { createPaneRunState, resolveCurrentEpicPane, updatePaneRunState, writePaneRunState } from "../extensions/workflow/pane-execution.ts";
+import { writePaneVerifyCommand } from "../extensions/workflow/pane-config.ts";
 import type { DelegationPublicApi, ProjectPanesApi } from "../extensions/workflow/project-pane-api.ts";
 
 function git(cwd: string, ...args: string[]): string { return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim(); }
@@ -79,6 +80,20 @@ test("emit failure remains transport-ambiguous and persists partial child eviden
     const artifactDir = path.join(f.context.runsRoot, "emit-ambiguous");
     assert.equal(fs.existsSync(path.join(artifactDir, "started.json")), true); assert.equal(fs.existsSync(path.join(artifactDir, "updates.json")), true); assert.equal(fs.existsSync(path.join(artifactDir, "failure.json")), true);
     assert.equal(JSON.parse(fs.readFileSync(path.join(artifactDir, "failure.json"), "utf8")).requestEmitted, true);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("dev primitive accepts the authoritative strict E41 pane verify command and keeps legacy npm safety", async () => {
+  const f = fixture(); try {
+    fs.rmSync(f.context.statePath, { force: true });
+    const task = issue(f.taskId, f.spec, "pi-workflow.dev"); const seen: DelegationRequest[] = []; const d = deps(f, seen, []);
+    d.show = () => task; d.children = () => [task]; d.readyTasks = () => [task]; d.id = () => "strict-verify";
+    writePaneVerifyCommand(f.context, "node --test test/e41-runtime.test.js");
+    d.verifyCommand = () => "node --test test/e41-runtime.test.js";
+    d.delegate = async (_e, _a, request) => { seen.push(request); throw new DelegationClientError("REQUEST_REJECTED", "stop after reservation", { requestEmitted: false }); };
+    const strict = await runPaneDevTask({ context: f.context, events: { emit: () => {}, on: () => () => {} }, taskId: f.taskId, controllerAttemptId: "strict-verify-attempt" }, d);
+    assert.equal(strict.outcome, "failed"); if (strict.outcome === "failed") assert.doesNotMatch(strict.message, /verifyCommand 不安全/);
+    assert.equal(seen.length, 1); assert.match(seen[0].task, /verifyCommand: node --test test\/e41-runtime\.test\.js/);
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
