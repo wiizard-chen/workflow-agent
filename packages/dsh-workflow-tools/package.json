@@ -1,0 +1,10 @@
+{
+  "name": "@wiizard/dsh-workflow-tools",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "DSH-workflow controlled tools: deterministic Beads state tools for epic lanes (wf_bd_query / wf_bd_task).",
+  "exports": {
+    ".": "./index.js"
+  }
+}
