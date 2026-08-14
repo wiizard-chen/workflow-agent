@@ -48,3 +48,10 @@ finalize           工件 commit a726461
 - 同前缀重复 probe(天花板命中率)测量。
 - 壳侧 HTTP API 实现(契约见 `DSH_COCKPIT_API.md`)。
 - `stop` 的 live 实测(marker 机制已实现)。
+
+## 阶段 5 增补:多模型 epic 级角色路由(2026-08-14)
+
+- **providers 接入(实测通过)**:settings.yaml `llm-pi-ai.providers` 新增 `codex2api`(baseURL `http://38.207.191.44:8080/v1`,api `openai-responses`,models gpt-5.6-sol/terra/luna)与 `zai`(baseURL `https://api.z.ai/api/coding/paas/v4`,api `openai-completions`,model glm-5.2);凭证入 `~/.dsh/.credentials.yaml`(0600)。`--patch` 探针双双成功(codex2api/terra 3.3s、zai/glm-5.2 3.2s)。
+- **epic 级角色配置**:`lane.json.roles = {dev|reviewer|final-reviewer|splitter: {provider, model}}`;runner `role-set`/`role-list` 命令;运行期经 env(`WF_<ROLE>_PROVIDER/MODEL`)+ profile `!!js` 表达式注入角色行 agentOptions(方案演进:--patch config 覆盖会整行替换,已弃用)。
+- **路由实测(run 记录 audit 证实子会话模型)**:reviewer 子会话 = `zai/glm-5.2`(审查 verdict=pass);dev 子会话 = `codex2api/gpt-5.6-terra`。
+- **壳侧**:lane 面板新增四角色 provider/model 编辑 + 保存(roles-set/roles-list API);commit `49cbbbb`。
