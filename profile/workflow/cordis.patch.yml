@@ -3,6 +3,12 @@
 # @wiizard/dsh-workflow-tools 内的 wf-role runtime 注册(provider/model/effort
 # 经 env 按 epic lane 配置路由),不再使用 dsh-tool-subagent 行。
 
+# session 持久化用明文 JSONL(壳实时尾随运行中的事件流;zstd 无法增量读)
+- id: session-persistence-jsonl
+  config:
+    root: !!js dshHomePath('sessions-workflow')
+    compression: "none"
+
 - insert:
     - id: wf-tools
       name: '@wiizard/dsh-workflow-tools'

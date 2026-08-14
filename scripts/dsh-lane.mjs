@@ -85,8 +85,13 @@ function extractJsonAll(text) {
 
 /** Audit the DSH session JSONL created inside [startedAt, endedAt] window:
  *  actual provider/model per session + aggregated usage (incl. cacheReadTokens). */
+const DSH_SESSION_ROOT = () => path.join(
+  process.env.DSH_HOME || path.join(process.env.HOME, ".dsh"),
+  process.env.DSH_LANE_SESSIONS ?? "sessions-workflow",
+);
+
 function auditSessions(cwd, startedAt, endedAt) {
-  const root = path.join(process.env.DSH_HOME || path.join(process.env.HOME, ".dsh"), "sessions");
+  const root = DSH_SESSION_ROOT();
   const abs = path.resolve(cwd);
   const projectKey = `--${abs.replace(/^\//, "").split("/").join("-")}--`;
   const projectDir = path.join(root, projectKey);
@@ -101,13 +106,16 @@ function auditSessions(cwd, startedAt, endedAt) {
       ? path.join(base, "session.jsonl.zstd")
       : fs.existsSync(path.join(base, "session.jsonl")) ? path.join(base, "session.jsonl") : null;
     if (!file) continue;
+    if (!file) continue;
     let raw;
     if (file.endsWith(".zstd")) {
       const r = spawnSync("zstd", ["-dc", file], { encoding: "utf8", maxBuffer: 512 * 1024 * 1024 });
       if (r.status !== 0) continue;
       raw = r.stdout;
-    } else {
+    } else if (file.endsWith(".jsonl")) {
       raw = fs.readFileSync(file, "utf8");
+    } else {
+      continue;
     }
     const lines = raw.split("\n");
     let header = null;
