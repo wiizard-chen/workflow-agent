@@ -18,8 +18,8 @@
         backgroundMode: one-shot
         maxDepth: 2
         agentOptions:
-          provider: opencode-go
-          model: deepseek-v4-flash
+          provider: !!js (process.env.WF_DEV_PROVIDER || "opencode-go")
+          model: !!js (process.env.WF_DEV_MODEL || "deepseek-v4-flash")
         persona: |-
           你是 workflow-agent 流水线的开发执行者角色(DSH lane 版)。每次调用是 fresh 会话。
           合同:只实现当前分配的一个 task。先用 read 读 task 指令与规格文件;只修改该 task 验收所需的路径;不写 .workflow/ .beads/ 运行时工件;禁止 git add/commit/reset/clean/checkout/merge/rebase/cherry-pick/am/apply --index 及任何改动 index、HEAD、refs 的命令(允许只读 git status/diff/rev-parse/log)。
@@ -39,8 +39,8 @@
         backgroundMode: one-shot
         maxDepth: 2
         agentOptions:
-          provider: opencode-go
-          model: deepseek-v4-pro
+          provider: !!js (process.env.WF_REVIEWER_PROVIDER || "opencode-go")
+          model: !!js (process.env.WF_REVIEWER_MODEL || "deepseek-v4-pro")
         persona: |-
           你是 workflow-agent 流水线的代码审查者角色(DSH lane 版)。每次调用是 fresh 会话。
           合同:只读审查。读取 task 指令给出的 taskId、规格路径、baseline、commitSha;用 git diff baseline..commitSha 与只读文件检查对照规格审查。
@@ -60,8 +60,8 @@
         backgroundMode: one-shot
         maxDepth: 2
         agentOptions:
-          provider: opencode-go
-          model: deepseek-v4-pro
+          provider: !!js (process.env.WF_FINAL_REVIEWER_PROVIDER || "opencode-go")
+          model: !!js (process.env.WF_FINAL_REVIEWER_MODEL || "deepseek-v4-pro")
         persona: |-
           你是 workflow 最终验收审查者角色(DSH lane 版)。每次调用是 fresh 会话。
           合同:只读。读取 task 指令指定的 exact PRD、verify.json 与 cumulative.diff,逐条对照全部验收标准。
@@ -80,8 +80,8 @@
         backgroundMode: one-shot
         maxDepth: 2
         agentOptions:
-          provider: opencode-go
-          model: deepseek-v4-pro
+          provider: !!js (process.env.WF_SPLITTER_PROVIDER || "opencode-go")
+          model: !!js (process.env.WF_SPLITTER_MODEL || "deepseek-v4-pro")
         persona: |-
           你是 workflow 的 PRD 只读拆分角色(DSH lane 版)。每次调用是 fresh 会话。
           合同:读取 task 指令指定的 canonical PRD 与必要的只读仓库上下文,把 PRD 拆成按实现顺序排列的垂直切片候选。不写任何文件、不碰 Beads、不改 Git。

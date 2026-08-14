@@ -14,12 +14,15 @@
  *   node scripts/dsh-lane.mjs finalize <repo> <epicId>
  *   node scripts/dsh-lane.mjs status   <repo> <epicId>
  *   node scripts/dsh-lane.mjs stop     <repo> <epicId>
+ *   node scripts/dsh-lane.mjs role-set <repo> <epicId> <role> <provider> <model>
+ *   node scripts/dsh-lane.mjs role-list <repo> <epicId>
  */
 import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as core from "../packages/dsh-workflow-tools/lib/core.js";
 import { sha256File } from "../packages/dsh-workflow-tools/lib/fsutil.js";
+import { gitHead } from "../packages/dsh-workflow-tools/lib/git.js";
 
 const DSH_BIN = process.env.DSH_BIN || "dsh";
 const DSH_PROFILE = process.env.DSH_PROFILE || "workflow";
@@ -224,6 +227,59 @@ if (cmd === "stop") {
 }
 
 // ---------------------------------------------------------------------------
+// per-epic role -> provider/model 配置(lane.json roles 段)
+// ---------------------------------------------------------------------------
+const ROLE_ROW_IDS = {
+  dev: "tool-subagent-wf-dev",
+  reviewer: "tool-subagent-wf-reviewer",
+  "final-reviewer": "tool-subagent-wf-final-reviewer",
+  splitter: "tool-subagent-wf-splitter",
+};
+
+function laneRoles(repo, epicId) {
+  const lp = core.lanePath(repo, epicId, CONFIG);
+  const lane = fs.existsSync(lp) ? JSON.parse(fs.readFileSync(lp, "utf8")) : {};
+  return (lane.roles && typeof lane.roles === "object") ? lane.roles : {};
+}
+
+if (cmd === "role-set") {
+  const [role, provider, model] = rest;
+  if (!role || !provider || !model) fail("role-set <role> <provider> <model>(role ∈ dev|reviewer|final-reviewer|splitter)");
+  if (!ROLE_ROW_IDS[role]) fail(`未知 role:${role}(dev|reviewer|final-reviewer|splitter)`);
+  const lp = core.lanePath(repo, epicId, CONFIG);
+  const lane = fs.existsSync(lp) ? JSON.parse(fs.readFileSync(lp, "utf8")) : { baseline: gitHead(repo) };
+  lane.roles = { ...(lane.roles ?? {}), [role]: { provider, model } };
+  fs.mkdirSync(path.dirname(lp), { recursive: true });
+  fs.writeFileSync(lp, JSON.stringify(lane, null, 2) + "\n");
+  console.log(`lane ${epicId} role ${role} = ${provider}/${model}`);
+  process.exit(0);
+}
+
+if (cmd === "role-list") {
+  console.log(JSON.stringify(laneRoles(repo, epicId), null, 2));
+  process.exit(0);
+}
+
+const ROLE_ENV_PREFIX = {
+  dev: "WF_DEV_",
+  reviewer: "WF_REVIEWER_",
+  "final-reviewer": "WF_FINAL_REVIEWER_",
+  splitter: "WF_SPLITTER_",
+};
+
+/** lane.json roles -> spawn env(WF_<ROLE>_PROVIDER/MODEL)。 */
+function roleEnv(repo, epicId) {
+  const env = {};
+  for (const [role, cfg] of Object.entries(laneRoles(repo, epicId))) {
+    const prefix = ROLE_ENV_PREFIX[role];
+    if (!prefix || !cfg?.provider || !cfg?.model) continue;
+    env[`${prefix}PROVIDER`] = String(cfg.provider);
+    env[`${prefix}MODEL`] = String(cfg.model);
+  }
+  return env;
+}
+
+// ---------------------------------------------------------------------------
 // run: spawn a dsh session in the epic worktree, record the run
 // ---------------------------------------------------------------------------
 if (cmd === "run") {
@@ -268,7 +324,12 @@ if (cmd === "run") {
   fs.writeFileSync(path.join(runsDir, `${runId}.json`), JSON.stringify(record, null, 2) + "\n");
 
   const outPath = path.join(runsDir, `${runId}.out`);
-  const child = spawn(DSH_BIN, ["--profile", DSH_PROFILE, promptText], { cwd: repo, stdio: ["ignore", "pipe", "pipe"] });
+  // per-epic role->model 经 env 注入(WF_<ROLE>_PROVIDER/MODEL)
+  const child = spawn(DSH_BIN, ["--profile", DSH_PROFILE, promptText], {
+    cwd: repo,
+    env: { ...process.env, DSH_BIN, ...roleEnv(repo, epicId) },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
   record.pid = child.pid;
   fs.writeFileSync(af, JSON.stringify({ runId, pid: child.pid, startedAt: record.startedAt }, null, 2) + "\n");
   fs.writeFileSync(path.join(runsDir, `${runId}.json`), JSON.stringify(record, null, 2) + "\n");
