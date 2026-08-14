@@ -229,12 +229,8 @@ if (cmd === "stop") {
 // ---------------------------------------------------------------------------
 // per-epic role -> provider/model 配置(lane.json roles 段)
 // ---------------------------------------------------------------------------
-const ROLE_ROW_IDS = {
-  dev: "tool-subagent-wf-dev",
-  reviewer: "tool-subagent-wf-reviewer",
-  "final-reviewer": "tool-subagent-wf-final-reviewer",
-  splitter: "tool-subagent-wf-splitter",
-};
+const ROLE_KEYS = ["dev", "reviewer", "final-reviewer", "splitter"];
+const EFFORT_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 function laneRoles(repo, epicId) {
   const lp = core.lanePath(repo, epicId, CONFIG);
@@ -243,15 +239,16 @@ function laneRoles(repo, epicId) {
 }
 
 if (cmd === "role-set") {
-  const [role, provider, model] = rest;
-  if (!role || !provider || !model) fail("role-set <role> <provider> <model>(role ∈ dev|reviewer|final-reviewer|splitter)");
-  if (!ROLE_ROW_IDS[role]) fail(`未知 role:${role}(dev|reviewer|final-reviewer|splitter)`);
+  const [role, provider, model, effort] = rest;
+  if (!role || !provider || !model) fail("role-set <role> <provider> <model> [effort](role ∈ dev|reviewer|final-reviewer|splitter)");
+  if (effort && !EFFORT_LEVELS.includes(effort)) fail(`effort ${effort} 不在 ${EFFORT_LEVELS.join("/")}`);
+  if (!ROLE_KEYS.includes(role)) fail(`未知 role:${role}(dev|reviewer|final-reviewer|splitter)`);
   const lp = core.lanePath(repo, epicId, CONFIG);
   const lane = fs.existsSync(lp) ? JSON.parse(fs.readFileSync(lp, "utf8")) : { baseline: gitHead(repo) };
-  lane.roles = { ...(lane.roles ?? {}), [role]: { provider, model } };
+  lane.roles = { ...(lane.roles ?? {}), [role]: { provider, model, ...(effort ? { effort } : {}) } };
   fs.mkdirSync(path.dirname(lp), { recursive: true });
   fs.writeFileSync(lp, JSON.stringify(lane, null, 2) + "\n");
-  console.log(`lane ${epicId} role ${role} = ${provider}/${model}`);
+  console.log(`lane ${epicId} role ${role} = ${provider}/${model}${effort ? ` effort=${effort}` : ""}`);
   process.exit(0);
 }
 
@@ -267,7 +264,7 @@ const ROLE_ENV_PREFIX = {
   splitter: "WF_SPLITTER_",
 };
 
-/** lane.json roles -> spawn env(WF_<ROLE>_PROVIDER/MODEL)。 */
+/** lane.json roles -> spawn env(WF_<ROLE>_PROVIDER/MODEL/EFFORT)。 */
 function roleEnv(repo, epicId) {
   const env = {};
   for (const [role, cfg] of Object.entries(laneRoles(repo, epicId))) {
@@ -275,6 +272,7 @@ function roleEnv(repo, epicId) {
     if (!prefix || !cfg?.provider || !cfg?.model) continue;
     env[`${prefix}PROVIDER`] = String(cfg.provider);
     env[`${prefix}MODEL`] = String(cfg.model);
+    if (cfg.effort) env[`${prefix}EFFORT`] = String(cfg.effort);
   }
   return env;
 }

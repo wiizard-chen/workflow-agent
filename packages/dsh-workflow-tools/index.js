@@ -14,9 +14,10 @@ import z from "@deepseek-ai/schemastery";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import * as bd from "./lib/bd.js";
 import * as core from "./lib/core.js";
+import { registerRoleRuntime } from "./lib/wf-role.js";
 
 const name = "wf-tools";
-const inject = ["tools"];
+const inject = ["tools", "subagents"];
 const Config = z.object({
   resultsRoot: z.string().default(".workflow/dsh"),
   defaultAssignee: z.string().default("pi-workflow.dev"),
@@ -57,6 +58,8 @@ async function guard(fn) {
 }
 
 function apply(ctx, config = {}) {
+  registerRoleRuntime(ctx);
+
   ctx.tools.register(defineTool({
     name: "wf_bd_query",
     description:
