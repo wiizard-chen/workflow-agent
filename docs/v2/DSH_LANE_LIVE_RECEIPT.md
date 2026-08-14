@@ -52,6 +52,12 @@ finalize           工件 commit a726461
 ## 阶段 5 增补:多模型 epic 级角色路由(2026-08-14)
 
 - **providers 接入(实测通过)**:settings.yaml `llm-pi-ai.providers` 新增 `codex2api`(baseURL `http://38.207.191.44:8080/v1`,api `openai-responses`,models gpt-5.6-sol/terra/luna)与 `zai`(baseURL `https://api.z.ai/api/coding/paas/v4`,api `openai-completions`,model glm-5.2);凭证入 `~/.dsh/.credentials.yaml`(0600)。`--patch` 探针双双成功(codex2api/terra 3.3s、zai/glm-5.2 3.2s)。
-- **epic 级角色配置**:`lane.json.roles = {dev|reviewer|final-reviewer|splitter: {provider, model}}`;runner `role-set`/`role-list` 命令;运行期经 env(`WF_<ROLE>_PROVIDER/MODEL`)+ profile `!!js` 表达式注入角色行 agentOptions(方案演进:--patch config 覆盖会整行替换,已弃用)。
+- **epic 级角色配置**:`lane.json.roles = {dev|reviewer|final-reviewer|splitter: {provider, model, effort}}`;runner `role-set`/`role-list` 命令;运行期经 env(`WF_<ROLE>_PROVIDER/MODEL/EFFORT`)注入。
 - **路由实测(run 记录 audit 证实子会话模型)**:reviewer 子会话 = `zai/glm-5.2`(审查 verdict=pass);dev 子会话 = `codex2api/gpt-5.6-terra`。
-- **壳侧**:lane 面板新增四角色 provider/model 编辑 + 保存(roles-set/roles-list API);commit `49cbbbb`。
+
+## 阶段 5b 增补:角色 effort(2026-08-14)
+
+- **缺口与修法**:dsh-tool-subagent 的 agentOptions 只接受 {provider, model, maxTokens},无 effort 面;fork 出自有角色运行时 `packages/dsh-workflow-tools/lib/wf-role.js`——注册 `wf-role` subagent provider,在 child setup 里 `installModelSelection({provider, model, reasoningEffort})`,并自带四个角色工具与 persona/toolFilter(profile 的四行 dsh-tool-subagent 行删除)。
+- **模型 effort 支持表**:settings.yaml 为 codex2api 三模型声明 `reasoningEfforts: {high: xhigh, xhigh: xhigh, max: max}`、zai glm-5.2 声明 `{off: null, medium: medium, high: high}`;未声明时 adapter 以 UNSUPPORTED_REASONING_EFFORT fail-closed(已实测此反例)。
+- **正例实测**:dev=codex2api/gpt-5.6-terra effort=xhigh —— child session `request/header` 含 `reasoningEffort: xhigh`,turn/end reason=completed。
+- **壳侧**:effort 下拉(off|minimal|low|medium|high|xhigh|max)、模板带 effort(gpt56:dev=high,审查=xhigh;deepseek-glm:审查=medium)、roles-set/roles-apply 透传 effort。
