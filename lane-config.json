@@ -1,0 +1,83 @@
+{
+  "$comment": "DSH lane 角色模型配置(项目级,直接编辑本文件即可生效,壳每次请求实时读取)。effortLevels 是可选推理强度;templates 是壳里的一键模板。provider/model 必须是 ~/.dsh/settings.yaml 的 llm-pi-ai.providers 里已注册的 id;effort 必须是该模型在 settings 里声明支持的值(见 reasoningEfforts),否则会被 adapter 确定性拒绝。",
+  "effortLevels": [
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+  ],
+  "templates": {
+    "deepseek-only": {
+      "label": "DeepSeek 全角色",
+      "roles": {
+        "dev": {
+          "provider": "opencode-go",
+          "model": "deepseek-v4-flash"
+        },
+        "reviewer": {
+          "provider": "opencode-go",
+          "model": "deepseek-v4-pro"
+        },
+        "final-reviewer": {
+          "provider": "opencode-go",
+          "model": "deepseek-v4-pro"
+        },
+        "splitter": {
+          "provider": "opencode-go",
+          "model": "deepseek-v4-pro"
+        }
+      }
+    },
+    "deepseek-glm": {
+      "label": "DeepSeek + GLM(dev=flash,审查=GLM)",
+      "roles": {
+        "dev": {
+          "provider": "opencode-go",
+          "model": "deepseek-v4-flash"
+        },
+        "reviewer": {
+          "provider": "zai",
+          "model": "glm-5.2",
+          "effort": "medium"
+        },
+        "final-reviewer": {
+          "provider": "zai",
+          "model": "glm-5.2",
+          "effort": "medium"
+        },
+        "splitter": {
+          "provider": "opencode-go",
+          "model": "deepseek-v4-pro"
+        }
+      }
+    },
+    "gpt56": {
+      "label": "GPT-5.6 分工(sol/terra/luna)",
+      "roles": {
+        "dev": {
+          "provider": "codex2api",
+          "model": "gpt-5.6-terra",
+          "effort": "high"
+        },
+        "reviewer": {
+          "provider": "codex2api",
+          "model": "gpt-5.6-luna",
+          "effort": "xhigh"
+        },
+        "final-reviewer": {
+          "provider": "codex2api",
+          "model": "gpt-5.6-luna",
+          "effort": "xhigh"
+        },
+        "splitter": {
+          "provider": "codex2api",
+          "model": "gpt-5.6-sol",
+          "effort": "xhigh"
+        }
+      }
+    }
+  }
+}
