@@ -1,0 +1,15 @@
+{
+  "name": "dsh-profile-workflow",
+  "private": true,
+  "dependencies": {
+    "@wiizard/dsh-workflow-tools": "file:./node_modules/@wiizard/dsh-workflow-tools"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "@deepseek-ai/dsh-base",
+        "@deepseek-ai/dsh-headless"
+      ]
+    }
+  }
+}

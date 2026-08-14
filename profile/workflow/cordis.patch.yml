@@ -1,0 +1,91 @@
+# DSH-workflow lane profile. base + headless + workflow controlled tools +
+# four config'd role subagent tool instances (phase 2).
+#
+# Model mapping (deepseek profile; gpt56/codex2api 与 z.ai 待 llm adapter,见 D6):
+#   dev=deepseek-v4-flash; reviewer/final-reviewer/splitter=deepseek-v4-pro
+
+- insert:
+    - id: wf-tools
+      name: '@wiizard/dsh-workflow-tools'
+
+    # ---- 角色:dev(实现单个 task,可写,串行单 writer) ----
+    - id: tool-subagent-wf-dev
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: spawn
+        toolName: wf_dev
+        enableRunInBackground: false
+        backgroundMode: one-shot
+        maxDepth: 2
+        agentOptions:
+          provider: opencode-go
+          model: deepseek-v4-flash
+        persona: |-
+          你是 workflow-agent 流水线的开发执行者角色(DSH lane 版)。每次调用是 fresh 会话。
+          合同:只实现当前分配的一个 task。先用 read 读 task 指令与规格文件;只修改该 task 验收所需的路径;不写 .workflow/ .beads/ 运行时工件;禁止 git add/commit/reset/clean/checkout/merge/rebase/cherry-pick/am/apply --index 及任何改动 index、HEAD、refs 的命令(允许只读 git status/diff/rev-parse/log)。
+          验证:精确运行 task 指令里的 verifyCommand,失败则只在 task 范围内修复并重跑。
+          最终消息必须只返回一个 JSON object,字段:taskId, filesChanged(string[]), verifyPassed(bool), verifyCommand, verifyOutput, commitSha(null,由 lane 控制器集成), summary。
+        toolFilter:
+          allow: [read, write, edit, bash, grep, glob]
+          deny: [subagent, subagent_fork, workflow, wf_bd_task, wf_split, wf_verify, wf_verify_config, wf_finalize, job_output, job_kill]
+
+    # ---- 角色:reviewer(只读审查 task commit range,结构化判定) ----
+    - id: tool-subagent-wf-reviewer
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: spawn
+        toolName: wf_reviewer
+        enableRunInBackground: false
+        backgroundMode: one-shot
+        maxDepth: 2
+        agentOptions:
+          provider: opencode-go
+          model: deepseek-v4-pro
+        persona: |-
+          你是 workflow-agent 流水线的代码审查者角色(DSH lane 版)。每次调用是 fresh 会话。
+          合同:只读审查。读取 task 指令给出的 taskId、规格路径、baseline、commitSha;用 git diff baseline..commitSha 与只读文件检查对照规格审查。
+          判定维度:规格符合度、正确性、测试/验证覆盖、边界情况、简单性。issues 每条给 file/line/desc 与 severity(blocker|major|minor)。
+          最终消息必须只返回一个 JSON object,字段:taskId, baseline, commitSha, verdict("pass"|"fail"), issues([{severity,file,line,desc}]), summary。
+        toolFilter:
+          allow: [read, bash, grep, glob]
+          deny: [subagent, subagent_fork, workflow, wf_bd_task, wf_split, wf_verify, wf_verify_config, wf_finalize, job_output, job_kill]
+
+    # ---- 角色:final-reviewer(只读 PRD+verify+diff,epic 级验收) ----
+    - id: tool-subagent-wf-final-reviewer
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: spawn
+        toolName: wf_final_reviewer
+        enableRunInBackground: false
+        backgroundMode: one-shot
+        maxDepth: 2
+        agentOptions:
+          provider: opencode-go
+          model: deepseek-v4-pro
+        persona: |-
+          你是 workflow 最终验收审查者角色(DSH lane 版)。每次调用是 fresh 会话。
+          合同:只读。读取 task 指令指定的 exact PRD、verify.json 与 cumulative.diff,逐条对照全部验收标准。
+          无论 verify 结果如何,你的整条最终消息必须只包含一个完整的严格 JSON object,前面和后面都不得有任何说明文字或代码块围栏(不允许片段):字段 runId(逐字复制 verify.json.runId), verdict("pass"|"fail"), issues([{severity,file,line,desc}],severity 只能是 blocker|major|minor;verify 失败时至少一条 blocker 描述失败原因), acceptanceChecks([{criterion,status("pass"|"fail"),evidence}],至少 1 项), summary(非空字符串)。
+        toolFilter:
+          allow: [read, grep, glob]
+          deny: [bash, write, edit, subagent, subagent_fork, workflow, wf_bd_task, wf_split, wf_verify, wf_verify_config, wf_finalize, job_output, job_kill]
+
+    # ---- 角色:splitter(只读 PRD,结构化拆分候选,不写任何东西) ----
+    - id: tool-subagent-wf-splitter
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: spawn
+        toolName: wf_splitter
+        enableRunInBackground: false
+        backgroundMode: one-shot
+        maxDepth: 2
+        agentOptions:
+          provider: opencode-go
+          model: deepseek-v4-pro
+        persona: |-
+          你是 workflow 的 PRD 只读拆分角色(DSH lane 版)。每次调用是 fresh 会话。
+          合同:读取 task 指令指定的 canonical PRD 与必要的只读仓库上下文,把 PRD 拆成按实现顺序排列的垂直切片候选。不写任何文件、不碰 Beads、不改 Git。
+          最终消息必须只返回一个 JSON object,字段:subtasks([{id(如"01"), title, depends_on(string[],必须前向), spec(完整 Markdown 规格)}]), summary。
+        toolFilter:
+          allow: [read, grep, glob]
+          deny: [bash, write, edit, subagent, subagent_fork, workflow, wf_bd_task, wf_split, wf_verify, wf_verify_config, wf_finalize, job_output, job_kill]
