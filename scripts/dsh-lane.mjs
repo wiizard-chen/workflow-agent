@@ -21,7 +21,7 @@ import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as core from "../packages/dsh-workflow-tools/lib/core.js";
-import { sha256File } from "../packages/dsh-workflow-tools/lib/fsutil.js";
+import { sha256File, slug } from "../packages/dsh-workflow-tools/lib/fsutil.js";
 import { gitHead } from "../packages/dsh-workflow-tools/lib/git.js";
 
 const DSH_BIN = process.env.DSH_BIN || "dsh";
@@ -190,6 +190,39 @@ if (cmd === "integrate") {
   process.exit(0);
 }
 
+if (cmd === "split-apply") {
+  const candidatesPath = path.join(core.epicResults(repo, epicId, CONFIG), "split-candidates.json");
+  if (!fs.existsSync(candidatesPath)) fail("没有 split-candidates.json:先运行 split 产出候选");
+  const candidates = JSON.parse(fs.readFileSync(candidatesPath, "utf8"));
+  const r = core.splitMaterialize({ repo, epicId, subtasks: candidates.subtasks, config: CONFIG });
+  console.log(r.text);
+  process.exit(0);
+}
+
+if (cmd === "review-task") {
+  const [taskId] = rest;
+  if (!taskId) fail("review-task <taskId>");
+  // 确定性解析 baseline(claim.json)/commit(HEAD)/spec(split manifest 映射)
+  const cp = core.claimPath(repo, epicId, taskId, CONFIG);
+  if (!fs.existsSync(cp)) fail(`没有 claim.json:${taskId} 必须先 claim`);
+  const claim = JSON.parse(fs.readFileSync(cp, "utf8"));
+  const manifestPath = path.join(core.epicResults(repo, epicId, CONFIG), "split.json");
+  let specPath;
+  if (fs.existsSync(manifestPath)) {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    const entry = (manifest.created ?? []).find((c) => c.id === taskId);
+    if (entry) {
+      const candidate = path.join(core.epicDir(repo, epicId, CONFIG), "subtasks", `${entry.logicalId}-${slug(entry.title)}.md`);
+      specPath = fs.existsSync(candidate) ? candidate : undefined;
+    }
+  }
+  if (!specPath) fail(`找不到 ${taskId} 的规格文件(split manifest 未记录该 task)`);
+  const runArgs = ["run", repo, epicId, "review", "--task", taskId, "--baseline", claim.baseline, "--commit", gitHead(repo), "--spec", specPath];
+  // 复用 run 命令的进程:直接 spawn 并代理输出
+  const child = spawn(process.execPath, [process.argv[1], ...runArgs], { cwd: repo, env: { ...process.env, DSH_BIN }, stdio: "inherit" });
+  child.on("exit", (code) => process.exit(code ?? 1));
+}
+
 if (cmd === "verify") {
   const r = core.verifyRun({ repo, epicId, config: CONFIG });
   console.log(r.text);
@@ -297,7 +330,7 @@ if (cmd === "run") {
   const prdPath = path.join(core.epicDir(repo, epicId, CONFIG), "prd.md");
   const results = core.epicResults(repo, epicId, CONFIG);
   const prompts = {
-    split: `调用 wf_splitter 子代理:prompt='读取 PRD ${prdPath},按实现顺序拆成垂直切片候选,最终只返回 JSON object(subtasks + summary)。';然后调用 wf_split 工具(repo=${repo}, epic_id=${epicId}) 把该输出的 subtasks 数组物化;最终输出 wf_split 的结果。`,
+    split: `调用 wf_splitter 子代理:prompt='读取 PRD ${prdPath},按实现顺序拆成垂直切片候选,最终只返回 JSON object(subtasks + summary)。';把其返回的 JSON 原样作为最终输出(不要物化)。`,
     execute: `先调用 wf_bd_task(action=claim, repo=${repo}, epic_id=${epicId}, task_id=${taskId}, assignee=pi-workflow.dev);然后调用 wf_dev 子代理:prompt='taskId=${taskId};expectedCwd=${repo};specPath=${specPath};verifyCommand=${verifyCmd};只实现这一个 task,禁止 git add/commit。';把 wf_dev 返回的 JSON 作为最终输出。`,
     review: `调用 wf_reviewer 子代理:prompt='taskId=${taskId};baseline=${baseline};commitSha=${commitSha};规格文件=${specPath};只读审查该 commit range。';把它返回的 JSON 作为最终输出。`,
     "final-review": `调用 wf_final_reviewer 子代理:prompt='读取 PRD ${prdPath}、verify.json 与 cumulative.diff(都在 ${results} 下),逐条验收,runId 必须逐字复制 verify.json 里的值。';把它返回的 JSON 作为最终输出。`,
@@ -350,6 +383,17 @@ if (cmd === "run") {
     record.roleResult = extractJson(out, role);
     record.outputFile = outPath;
     record.audit = auditSessions(repo, record.startedAt, record.endedAt);
+    // split: persist splitter candidates for the deterministic split-apply step.
+    if (role === "split" && record.status === "completed" && record.roleResult?.subtasks) {
+      try {
+        const candidatesPath = path.join(results, "split-candidates.json");
+        fs.writeFileSync(candidatesPath, JSON.stringify(record.roleResult, null, 2) + "\n");
+      } catch (e) {
+        record.roleResult = undefined;
+        record.status = "failed";
+        record.stderrTail = `split candidates persist failed: ${e.message}`;
+      }
+    }
     // final-review: deterministically persist the evidence pair for wf_finalize.
     if (role === "final-review" && record.status === "completed" && record.roleResult) {
       try {
