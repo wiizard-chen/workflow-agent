@@ -1,0 +1,322 @@
+#!/usr/bin/env node
+/**
+ * dsh-lane — DSH lane runner: the deterministic cockpit backend.
+ * Each command = one cockpit button click. No model in the loop except the
+ * `run` subcommands (which spawn `dsh --profile workflow` sessions).
+ *
+ * Usage:
+ *   node scripts/dsh-lane.mjs init    <repo> <epicId> [verifyCommand]
+ *   node scripts/dsh-lane.mjs run     <repo> <epicId> <role> [--task <id> --spec <p> --baseline <sha> --commit <sha>] "<prompt override>"
+ *        roles: split | execute | review | final-review | custom
+ *   node scripts/dsh-lane.mjs integrate <repo> <epicId> <taskId> <runId> [--allow a,b]
+ *   node scripts/dsh-lane.mjs close    <repo> <epicId> <taskId> <commitSha> [reason]
+ *   node scripts/dsh-lane.mjs verify   <repo> <epicId>
+ *   node scripts/dsh-lane.mjs finalize <repo> <epicId>
+ *   node scripts/dsh-lane.mjs status   <repo> <epicId>
+ *   node scripts/dsh-lane.mjs stop     <repo> <epicId>
+ */
+import { spawn, spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as core from "../packages/dsh-workflow-tools/lib/core.js";
+import { sha256File } from "../packages/dsh-workflow-tools/lib/fsutil.js";
+
+const DSH_BIN = process.env.DSH_BIN || "dsh";
+const DSH_PROFILE = process.env.DSH_PROFILE || "workflow";
+const CONFIG = { resultsRoot: ".workflow/dsh", defaultAssignee: "pi-workflow.dev" };
+
+const args = process.argv.slice(2);
+const [cmd, repo, epicId, ...rest] = args;
+
+function usage() {
+  console.error(`用法见文件头。未知命令:${cmd}`);
+  process.exit(2);
+}
+
+function activeRunFile(repo, epicId) {
+  return path.join(core.runsDir(repo, epicId, CONFIG), "active-run.json");
+}
+
+function readRunRecord(repo, epicId, runId) {
+  const f = path.join(core.runsDir(repo, epicId, CONFIG), `${runId}.json`);
+  if (!fs.existsSync(f)) return undefined;
+  try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch (_e) { return undefined; }
+}
+
+function fail(msg) {
+  console.error(`错误:${msg}`);
+  process.exit(1);
+}
+
+process.on("uncaughtException", (e) => { console.error(`错误:${e.message}`); process.exit(1); });
+
+/** Extract every top-level balanced {...} JSON block from agent output. */
+function extractJsonAll(text) {
+  const trimmed = String(text || "").trim();
+  const out = [];
+  const starts = [];
+  for (let i = 0; i < trimmed.length; i++) if (trimmed[i] === "{") starts.push(i);
+  for (const s of starts) {
+    let depth = 0, inStr = false, esc = false;
+    for (let j = s; j < trimmed.length; j++) {
+      const ch = trimmed[j];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === "\\") esc = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') inStr = true;
+      else if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          try { out.push(JSON.parse(trimmed.slice(s, j + 1))); } catch (_e) { /* skip */ }
+          break;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/** Audit the DSH session JSONL created inside [startedAt, endedAt] window:
+ *  actual provider/model per session + aggregated usage (incl. cacheReadTokens). */
+function auditSessions(cwd, startedAt, endedAt) {
+  const root = path.join(process.env.DSH_HOME || path.join(process.env.HOME, ".dsh"), "sessions");
+  const abs = path.resolve(cwd);
+  const projectKey = `--${abs.replace(/^\//, "").split("/").join("-")}--`;
+  const projectDir = path.join(root, projectKey);
+  if (!fs.existsSync(projectDir)) return undefined;
+  const startMs = Date.parse(startedAt) - 5000;
+  const endMs = Date.parse(endedAt) + 5000;
+  const seen = [];
+  const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
+  for (const dir of fs.readdirSync(projectDir)) {
+    const base = path.join(projectDir, dir);
+    const file = fs.existsSync(path.join(base, "session.jsonl.zstd"))
+      ? path.join(base, "session.jsonl.zstd")
+      : fs.existsSync(path.join(base, "session.jsonl")) ? path.join(base, "session.jsonl") : null;
+    if (!file) continue;
+    let raw;
+    if (file.endsWith(".zstd")) {
+      const r = spawnSync("zstd", ["-dc", file], { encoding: "utf8", maxBuffer: 512 * 1024 * 1024 });
+      if (r.status !== 0) continue;
+      raw = r.stdout;
+    } else {
+      raw = fs.readFileSync(file, "utf8");
+    }
+    const lines = raw.split("\n");
+    let header = null;
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const e = JSON.parse(line);
+        if (e.type === "session") { header = e; break; }
+      } catch (_e) { /* skip */ }
+    }
+    if (!header || header.createdAt < startMs || header.createdAt > endMs) continue;
+    const models = new Map();
+    for (const line of lines) {
+      let e;
+      try { e = JSON.parse(line); } catch (_e) { continue; }
+      if (e.type === "request/header") {
+        const hc = e.data?.header?.config;
+        const provider = hc?.provider ?? e.data?.provider;
+        const model = hc?.model ?? e.data?.model;
+        if (model) {
+          const key = `${provider ?? "?"}/${model}`;
+          models.set(key, (models.get(key) || 0) + 1);
+        }
+      }
+      const u = e.data?.chunk?.usage;
+      if (e.type === "assistant/chunk" && u) {
+        usage.inputTokens += u.inputTokens || 0;
+        usage.outputTokens += u.outputTokens || 0;
+        usage.cacheReadTokens += u.cacheReadTokens || 0;
+      }
+    }
+    seen.push({ sessionId: header.id, createdAt: new Date(header.createdAt).toISOString(), models: Object.fromEntries(models) });
+  }
+  if (seen.length === 0) return undefined;
+  return { sessions: seen, usage };
+}
+function extractJson(text, role) {
+  const candidates = extractJsonAll(text);
+  if (candidates.length === 0) return undefined;
+  if (role === "final-review") {
+    const contract = candidates.find((c) => c && typeof c === "object"
+      && typeof c.runId === "string" && ["pass", "fail"].includes(c.verdict)
+      && Array.isArray(c.acceptanceChecks));
+    if (contract) return contract;
+  }
+  return candidates.at(-1);
+}
+
+// ---------------------------------------------------------------------------
+// deterministic commands
+// ---------------------------------------------------------------------------
+if (cmd === "init") {
+  if (!repo || !epicId) usage();
+  const r = core.laneInit({ repo, epicId, verifyCommand: rest[0], config: CONFIG });
+  console.log(r.text);
+  process.exit(0);
+}
+
+if (cmd === "close") {
+  const [taskId, commitSha, ...reason] = rest;
+  if (!taskId || !commitSha) fail("close <taskId> <commitSha> [reason]");
+  const r = core.bdTaskClose({ repo, epicId, taskId, commitSha, text: reason.join(" ") || undefined, config: CONFIG });
+  console.log(`closed ${taskId}: commit=${r.commitSha} commits=${r.commits}`);
+  process.exit(0);
+}
+
+if (cmd === "integrate") {
+  const [taskId, runId, ...opts] = rest;
+  if (!taskId || !runId) fail("integrate <taskId> <runId> [--allow a,b]");
+  let allowPaths;
+  const ai = opts.indexOf("--allow");
+  if (ai >= 0) {
+    allowPaths = opts[ai + 1]?.split(",").map((s) => s.trim()).filter(Boolean);
+  } else {
+    const rec = readRunRecord(repo, epicId, runId);
+    allowPaths = Array.isArray(rec?.roleResult?.filesChanged) ? rec.roleResult.filesChanged : undefined;
+  }
+  const r = core.integrateTask({ repo, epicId, taskId, runId, allowPaths, config: CONFIG });
+  console.log(r.text);
+  process.exit(0);
+}
+
+if (cmd === "verify") {
+  const r = core.verifyRun({ repo, epicId, config: CONFIG });
+  console.log(r.text);
+  process.exit(0);
+}
+
+if (cmd === "finalize") {
+  const r = core.finalizeRun({ repo, epicId, config: CONFIG });
+  console.log(r.text);
+  process.exit(0);
+}
+
+if (cmd === "status") {
+  const lane = JSON.parse(fs.readFileSync(core.lanePath(repo, epicId, CONFIG), "utf8"));
+  const runsDir = core.runsDir(repo, epicId, CONFIG);
+  const runs = fs.existsSync(runsDir)
+    ? fs.readdirSync(runsDir).filter((f) => f.endsWith(".json") && f !== "active-run.json").map((f) => JSON.parse(fs.readFileSync(path.join(runsDir, f), "utf8")))
+    : [];
+  const active = fs.existsSync(activeRunFile(repo, epicId)) ? JSON.parse(fs.readFileSync(activeRunFile(repo, epicId), "utf8")) : undefined;
+  const children = JSON.parse(JSON.stringify(core.bdQuery({ repo, epicId, action: "children" })));
+  console.log(JSON.stringify({ lane, activeRun: active ?? null, runs, children: JSON.parse(children) }, null, 2));
+  process.exit(0);
+}
+
+if (cmd === "stop") {
+  const af = activeRunFile(repo, epicId);
+  if (!fs.existsSync(af)) { console.log("没有 active run"); process.exit(0); }
+  const active = JSON.parse(fs.readFileSync(af, "utf8"));
+  // dsh exits 0 on graceful SIGTERM, so the interrupted verdict must come from
+  // this marker, not from the exit code (SPIKE-0 P3 finding).
+  fs.writeFileSync(path.join(core.runsDir(repo, epicId, CONFIG), `${active.runId}.interrupt`), new Date().toISOString() + "\n");
+  try { process.kill(active.pid, "SIGTERM"); } catch (_e) { /* already gone */ }
+  console.log(`已向 run ${active.runId} (pid ${active.pid}) 发送 SIGTERM(interrupted marker 已写)`);
+  process.exit(0);
+}
+
+// ---------------------------------------------------------------------------
+// run: spawn a dsh session in the epic worktree, record the run
+// ---------------------------------------------------------------------------
+if (cmd === "run") {
+  const [role, ...ropts] = rest;
+  if (!role) usage();
+  const opt = (name) => {
+    const i = ropts.indexOf(name);
+    return i >= 0 && i + 1 < ropts.length ? ropts[i + 1] : undefined;
+  };
+  const taskId = opt("--task");
+  const specPath = opt("--spec");
+  const baseline = opt("--baseline");
+  const commitSha = opt("--commit");
+  const verifyCmd = opt("--verify");
+  const promptOverride = opt("--prompt");
+
+  const prdPath = path.join(core.epicDir(repo, epicId, CONFIG), "prd.md");
+  const results = core.epicResults(repo, epicId, CONFIG);
+  const prompts = {
+    split: `调用 wf_splitter 子代理:prompt='读取 PRD ${prdPath},按实现顺序拆成垂直切片候选,最终只返回 JSON object(subtasks + summary)。';然后调用 wf_split 工具(repo=${repo}, epic_id=${epicId}) 把该输出的 subtasks 数组物化;最终输出 wf_split 的结果。`,
+    execute: `先调用 wf_bd_task(action=claim, repo=${repo}, epic_id=${epicId}, task_id=${taskId}, assignee=pi-workflow.dev);然后调用 wf_dev 子代理:prompt='taskId=${taskId};expectedCwd=${repo};specPath=${specPath};verifyCommand=${verifyCmd};只实现这一个 task,禁止 git add/commit。';把 wf_dev 返回的 JSON 作为最终输出。`,
+    review: `调用 wf_reviewer 子代理:prompt='taskId=${taskId};baseline=${baseline};commitSha=${commitSha};规格文件=${specPath};只读审查该 commit range。';把它返回的 JSON 作为最终输出。`,
+    "final-review": `调用 wf_final_reviewer 子代理:prompt='读取 PRD ${prdPath}、verify.json 与 cumulative.diff(都在 ${results} 下),逐条验收,runId 必须逐字复制 verify.json 里的值。';把它返回的 JSON 作为最终输出。`,
+  };
+  const promptText = promptOverride ?? prompts[role];
+  if (!promptText) fail(`未知 role:${role}(split|execute|review|final-review|custom;custom 需 --prompt)`);
+
+  if (!fs.existsSync(repo)) fail(`repo 不存在:${repo}`);
+  if (!fs.existsSync(core.lanePath(repo, epicId, CONFIG))) fail("lane 未初始化:先 init");
+
+  const af = activeRunFile(repo, epicId);
+  if (fs.existsSync(af)) {
+    const active = JSON.parse(fs.readFileSync(af, "utf8"));
+    try { process.kill(active.pid, 0); fail(`lane busy: run ${active.runId} (pid ${active.pid}) 仍在运行;单 writer`); }
+    catch (_e) { fs.rmSync(af, { force: true }); /* stale */ }
+  }
+
+  const runId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const runsDir = core.runsDir(repo, epicId, CONFIG);
+  fs.mkdirSync(runsDir, { recursive: true });
+  const record = { runId, role, taskId: taskId ?? null, startedAt: new Date().toISOString(), status: "running" };
+  fs.writeFileSync(path.join(runsDir, `${runId}.json`), JSON.stringify(record, null, 2) + "\n");
+
+  const outPath = path.join(runsDir, `${runId}.out`);
+  const child = spawn(DSH_BIN, ["--profile", DSH_PROFILE, promptText], { cwd: repo, stdio: ["ignore", "pipe", "pipe"] });
+  record.pid = child.pid;
+  fs.writeFileSync(af, JSON.stringify({ runId, pid: child.pid, startedAt: record.startedAt }, null, 2) + "\n");
+  fs.writeFileSync(path.join(runsDir, `${runId}.json`), JSON.stringify(record, null, 2) + "\n");
+
+  let out = "", err = "";
+  child.stdout.on("data", (d) => { out += d; fs.appendFileSync(outPath, d); });
+  child.stderr.on("data", (d) => { err += d; });
+
+  let killedBySignal = false;
+  const killer = () => { killedBySignal = true; };
+  child.on("exit", (code, signal) => {
+    if (signal) killedBySignal = true;
+    const interruptMarker = path.join(runsDir, `${runId}.interrupt`);
+    const interrupted = killedBySignal || fs.existsSync(interruptMarker);
+    if (interrupted) fs.rmSync(interruptMarker, { force: true });
+    record.endedAt = new Date().toISOString();
+    record.exitCode = code ?? null;
+    record.signal = signal ?? null;
+    record.status = interrupted ? "interrupted" : code === 0 ? "completed" : "failed";
+    record.roleResult = extractJson(out, role);
+    record.outputFile = outPath;
+    record.audit = auditSessions(repo, record.startedAt, record.endedAt);
+    // final-review: deterministically persist the evidence pair for wf_finalize.
+    if (role === "final-review" && record.status === "completed" && record.roleResult) {
+      try {
+        const verifyPath = path.join(results, "verify.json");
+        const verify = JSON.parse(fs.readFileSync(verifyPath, "utf8"));
+        fs.writeFileSync(path.join(results, "final-review.json"), JSON.stringify(record.roleResult, null, 2) + "\n");
+        fs.writeFileSync(path.join(results, "final-review.audit.json"), JSON.stringify({
+          status: "completed",
+          verifyRunId: verify.runId,
+          verifySha256: sha256File(verifyPath),
+          completedAt: new Date().toISOString(),
+        }, null, 2) + "\n");
+      } catch (e) {
+        record.roleResult = undefined;
+        record.status = "failed";
+        record.stderrTail = `final-review evidence persist failed: ${e.message}`;
+      }
+    }
+    fs.writeFileSync(path.join(runsDir, `${runId}.json`), JSON.stringify(record, null, 2) + "\n");
+    fs.rmSync(af, { force: true });
+    if (err && !record.stderrTail) record.stderrTail = err.slice(-1000);
+    console.log(JSON.stringify({ runId, status: record.status, exitCode: record.exitCode, signal: record.signal, roleResult: record.roleResult }, null, 2));
+    process.exit(record.status === "completed" ? 0 : 1);
+  });
+  process.on("SIGTERM", () => { try { child.kill("SIGTERM"); } catch (_e) { /* noop */ } });
+  process.on("SIGINT", () => { try { child.kill("SIGTERM"); } catch (_e) { /* noop */ } });
+} else {
+  usage();
+}
