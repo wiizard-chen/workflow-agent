@@ -12,6 +12,12 @@
   ],
   "scripts": {
     "setup": "bash scripts/setup.sh",
+    "doctor": "bash scripts/v2lite-dsh-requirements.sh",
+    "test:dsh": "node --test test/epic-worktree-dsh.test.mjs test/dsh-lane-revision-commands.test.mjs test/dsh-revision-runtime-smoke.test.mjs test/revision-kernel.test.mjs test/revision-decision.test.mjs test/revision-quiesce.test.mjs test/revision-controller.test.mjs test/revision-application-bd.test.mjs",
+    "sync:profiles": "bash scripts/dsh-sync-profile-tools.sh && bash scripts/dsh-sync-profile-web.sh",
+    "shell:dev": "npm --prefix apps/bead-me-up-scotty run dev",
+    "shell:build": "npm --prefix apps/bead-me-up-scotty run build",
+    "shell:serve": "npm --prefix apps/bead-me-up-scotty run serve",
     "test:v1": "node --experimental-strip-types test/workflow-logic.test.ts && node --experimental-strip-types test/workflow-split-materializer.test.ts && node --experimental-strip-types --test test/delivery-prepare.test.ts",
     "test:e17-api": "node --experimental-strip-types scripts/test-pinned-project-pane-api.mjs",
     "test:e17-worktrees": "node --experimental-strip-types --test test/epic-worktrees.test.ts",
