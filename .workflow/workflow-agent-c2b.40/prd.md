@@ -2,7 +2,7 @@
 
 > **Status:** DRAFT —— 待 Human Governor 审批。批准前不执行任何删除。
 > **Beads task:** `workflow-agent-c2b-40`（type=epic，parent=`workflow-agent-c2b`，line=`v2-lite-DSH`；本版 bd 不接受点号显式 ID，故用连字符）
-> **Branch:** `v2-lite-DSH`（本 epic 只允许落在这个分支；基线 = `a057cb6`）
+> **Branch:** `v2-lite-DSH`（本 epic 只允许落在这个分支；清理基线 = `f7b90ff`，其中 3002 merge 基线 = `a057cb6`）
 > **工具体检:** `bash scripts/v2lite-dsh-requirements.sh`（已随本 PRD 落地）
 > **3002 代码:** 已包含于 `apps/bead-me-up-scotty/`（squash merge 自 shell fork `bead-me-up-scotty` main @ `90fadfd`）
 
@@ -109,7 +109,7 @@ AGENTS.md / CLAUDE.md               # 重写或最小化,只描述本仓库
 ## 6. 实施任务拆分（批准后再创建 Beads children）
 
 ### 0. Baseline 与 doctor（本 PRD 随附前置，已完成脚本落地）
-- 基线 `a057cb6`；确认分支 `v2-lite-DSH` 工作区干净；
+- 清理基线 `f7b90ff`（3002 merge 基线 `a057cb6`）；确认分支 `v2-lite-DSH` 工作区干净；
 - `scripts/v2lite-dsh-requirements.sh` 可运行并正确报告必装工具：git、node、npm、zstd、dsh、bd、profile 同步、3002 依赖、3002/3080 端口、git 分支；
 - 通过标准：`bash scripts/v2lite-dsh-requirements.sh` 输出 6 个检查段且退出码语义正确（required 缺失=1）。
 
