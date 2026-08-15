@@ -140,7 +140,6 @@ export function createSuccessorEpic({ repo, predecessorEpicId, requestId, title,
   const successorId = bd.create(repo, {
     title,
     type: "epic",
-    parent: tx.epicId,
     priority: 2,
     description: problemStatement,
     labels: ["wf:successor-epic", "wf:prd-revision"],

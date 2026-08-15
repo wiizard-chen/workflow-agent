@@ -45,7 +45,7 @@ export const TRANSITIONS = {
   requested: ["quiescing", "rejected", "abandoned"],
   quiescing: ["awaiting-decision-record", "quiesce-failed"],
   "awaiting-decision-record": ["candidate-generating", "cancelled-awaiting-continue", "successor-created", "rejected", "abandoned"],
-  "candidate-generating": ["candidate-reviewing", "awaiting-decision-record", "abandoned"],
+  "candidate-generating": ["candidate-reviewing", "awaiting-decision-record", "successor-created", "abandoned"],
   "candidate-reviewing": ["awaiting-approval", "awaiting-decision-record", "candidate-generating", "rejected", "abandoned"],
   "awaiting-approval": ["approved", "awaiting-decision-record", "candidate-generating", "rejected", "abandoned"],
   approved: ["applying", "abandoned"],
