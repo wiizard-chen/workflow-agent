@@ -152,15 +152,30 @@ Runtime artifacts(不提交 Git):
 
 Application Journal phases 与 c2b.36 相同;失败从最后 verified phase 幂等向前恢复;active pointer 只在 Beads/dependencies/controller commit/delivery 全部 readback 通过后切换。
 
-## 7. 垂直实现任务建议
+## 7. 冻结实现任务拆分(经 Human Governor 确认拆 child)
 
+0. **DSH lane epic worktree 前置**:把 Pi `extensions/workflow/epic-worktrees.ts` 的 canonical worktree 语义移植为 DSH lane 纯 JS 模块;`lane init/open/build/run/revise` 统一以 `epic/<epicId>` worktree 为 cwd;3002 launcher 也按 epic worktree 创建/打开 3080 会话。
 1. **revision 纯内核与状态机**:schema、不可变路径、Decision/Bundle/journal hashing、one-active transaction、状态转换与 next action。
 2. **quiesce 与 provisional evidence**:调度闸门、安全边界、provisional patch capture、危险状态拒绝。
 3. **Decision Record / reviser / revision reviewer 角色契约**:结构化 JSON、fresh 只读 reviewer、evidence 失效规则。
-4. **DSH 命令 + model tools + approval-gated apply**:`/revise`、`wf_revision_*`、`wf_revision_apply` 与 ApprovalPanel 绑定。
+4. **DSH 命令 + model tools + approval-gated apply**:`/revise`、`wf_revision_*`、`wf_revision_apply` 与 ApprovalPanel 绑定(先 A 方案,后续 B 增强)。
 5. **Task reconciliation + Beads decision + Application Journal forward recovery**。
 6. **Controller commit、pointer switch、No-Change、fresh continue、successor epic 流程**。
 7. **Fault injection、真实 DSH runtime smoke、3002 看板状态、receipt/docs/final review**。
+
+Beads child 依赖链:
+
+```text
+.38.5.1  epic worktree
+  ├→ .38.5.2  revision kernel/state
+  │     ├→ .38.5.3  quiesce/provisional
+  │     ├→ .38.5.4  decision/reviser/reviewer
+  │     │     └→ .38.5.5  DSH commands/tools/approval
+  │     └──────────→ .38.5.5
+  ├→ .38.5.6  reconciliation/journal(depends .5.3 + .5.5)
+  └→ .38.5.7  controller/pointer/successor(depends .5.5 + .5.6)
+        └→ .38.5.8  fault injection/smoke/docs(depends .5.7)
+```
 
 ## 8. DSH 版验收标准(继承 c2b.36,替换运行时)
 
@@ -185,8 +200,9 @@ Application Journal phases 与 c2b.36 相同;失败从最后 verified phase 幂�
 
 与 c2b.36 相同:task 并行、daemon/后台队列、自动 merge/push/PR/release、multi-tenant security、修改 closed epic、自动 successor、自动 Trust、重写历史。
 
-## 10. 待 Human Governor 确认
+## 10. Human Governor 已确认决策
 
-1. **精确 Bundle 审批 UI**:DSH ApprovalPanel 的 approval reason 绑定 bundle SHA,但无法在首版展示完整 diff;接受该 v1 形态,还是需要在 3002 LanePanel 增加“查看 Bundle/批准/拒绝”专用审批面?
-2. **repo/cwd 语义**:lane 会话 cwd 当前为产品 canonical repo,不是每 epic 独立 git worktree;E42 controller commit 直接落在 canonical repo 的 lane branch/当前 HEAD,还是先补齐 epic worktree?
-3. **任务拆法**:`.38.5` 保持单个 task 直接实现,还是在 bd 下创建 7 个 `.38.5.x` child tasks 逐项交付?
+1. **Bundle 审批 UI**:先 A 后 B。A = DSH ApprovalPanel,approval reason 绑定 exact Bundle SHA;后续 B = 3002 LanePanel 专用查看/批准/拒绝面。
+2. **repo/cwd 语义**:先补齐 DSH lane epic worktree。后续所有 lane 会话、runner、launcher 以 `epic/<epicId>` worktree 为 canonical cwd。
+3. **任务拆法**:拆 child。按 §7 的 0–7 共 8 个 `.38.5.x` child tasks 交付,依赖关系以 bd `blocks` 为准。
+

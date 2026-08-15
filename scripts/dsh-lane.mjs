@@ -23,13 +23,49 @@ import * as path from "node:path";
 import * as core from "../packages/dsh-workflow-tools/lib/core.js";
 import { sha256File, slug } from "../packages/dsh-workflow-tools/lib/fsutil.js";
 import { gitHead } from "../packages/dsh-workflow-tools/lib/git.js";
+import { ensureEpicWorktree, resolveExistingEpicWorktree } from "../packages/dsh-workflow-tools/lib/epic-worktree.js";
 
 const DSH_BIN = process.env.DSH_BIN || "dsh";
 const DSH_PROFILE = process.env.DSH_PROFILE || "workflow";
 const CONFIG = { resultsRoot: ".workflow/dsh", defaultAssignee: "pi-workflow.dev" };
 
 const args = process.argv.slice(2);
-const [cmd, repo, epicId, ...rest] = args;
+let [cmd, repo, epicId, ...rest] = args;
+
+const WORKTREE_COMMANDS = new Set([
+  "init", "run", "integrate", "close", "verify", "finalize", "split-apply",
+  "review-task", "stop", "role-set", "role-list",
+]);
+
+function requireLaneWorktree() {
+  if (!repo || !epicId) usage();
+  const wt = ensureEpicWorktree(repo, epicId);
+  repo = wt.worktreePath;
+  return wt;
+}
+
+function existingLaneWorktree() {
+  if (!repo || !epicId) usage();
+  return resolveExistingEpicWorktree(repo, epicId);
+}
+
+// Explicit worktree commands for the 3002 shell / launcher.
+if (cmd === "worktree-ensure") {
+  const wt = requireLaneWorktree();
+  console.log(JSON.stringify({ ok: true, ...wt }, null, 2));
+  process.exit(0);
+}
+
+if (cmd === "worktree-resolve") {
+  const wt = existingLaneWorktree();
+  console.log(JSON.stringify(wt ? { ok: true, ...wt } : { ok: true, exists: false }, null, 2));
+  process.exit(0);
+}
+
+// All lane mutations/role operations are worktree-rooted.
+if (WORKTREE_COMMANDS.has(cmd)) {
+  requireLaneWorktree();
+}
 
 function usage() {
   console.error(`用法见文件头。未知命令:${cmd}`);
@@ -244,14 +280,17 @@ if (cmd === "finalize") {
 }
 
 if (cmd === "status") {
-  const lane = JSON.parse(fs.readFileSync(core.lanePath(repo, epicId, CONFIG), "utf8"));
-  const runsDir = core.runsDir(repo, epicId, CONFIG);
+  const wt = existingLaneWorktree();
+  const laneRoot = wt?.worktreePath ?? repo;
+  const lanePath = core.lanePath(laneRoot, epicId, CONFIG);
+  const lane = fs.existsSync(lanePath) ? JSON.parse(fs.readFileSync(lanePath, "utf8")) : null;
+  const runsDir = core.runsDir(laneRoot, epicId, CONFIG);
   const runs = fs.existsSync(runsDir)
     ? fs.readdirSync(runsDir).filter((f) => f.endsWith(".json") && f !== "active-run.json").map((f) => JSON.parse(fs.readFileSync(path.join(runsDir, f), "utf8")))
     : [];
-  const active = fs.existsSync(activeRunFile(repo, epicId)) ? JSON.parse(fs.readFileSync(activeRunFile(repo, epicId), "utf8")) : undefined;
-  const children = JSON.parse(JSON.stringify(core.bdQuery({ repo, epicId, action: "children" })));
-  console.log(JSON.stringify({ lane, activeRun: active ?? null, runs, children: JSON.parse(children) }, null, 2));
+  const active = fs.existsSync(activeRunFile(laneRoot, epicId)) ? JSON.parse(fs.readFileSync(activeRunFile(laneRoot, epicId), "utf8")) : undefined;
+  const children = JSON.parse(JSON.stringify(core.bdQuery({ repo: laneRoot, epicId, action: "children" })));
+  console.log(JSON.stringify({ lane, activeRun: active ?? null, runs, children: JSON.parse(children), worktree: wt ? { path: wt.worktreePath, branch: wt.branch, head: wt.head } : null }, null, 2));
   process.exit(0);
 }
 
