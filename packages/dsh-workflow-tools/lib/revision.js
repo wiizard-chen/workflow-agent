@@ -44,7 +44,7 @@ export const SETTLED_STATES = new Set([
 export const TRANSITIONS = {
   requested: ["quiescing", "rejected", "abandoned"],
   quiescing: ["awaiting-decision-record", "quiesce-failed"],
-  "awaiting-decision-record": ["candidate-generating", "rejected", "abandoned"],
+  "awaiting-decision-record": ["candidate-generating", "cancelled-awaiting-continue", "successor-created", "rejected", "abandoned"],
   "candidate-generating": ["candidate-reviewing", "awaiting-decision-record", "abandoned"],
   "candidate-reviewing": ["awaiting-approval", "awaiting-decision-record", "candidate-generating", "rejected", "abandoned"],
   "awaiting-approval": ["approved", "awaiting-decision-record", "candidate-generating", "rejected", "abandoned"],
@@ -240,6 +240,15 @@ export function transitionRevision({ repo, epicId, requestId, to, from = undefin
     }
   }
   return readback;
+}
+
+export function patchRevisionFields({ repo, epicId, requestId, fields, config }) {
+  const file = transactionPath(revisionDir(repo, epicId, config), requestId);
+  const before = readJson(file);
+  if (!before) throw new RevisionError("REVISION_NOT_FOUND", `Revision transaction not found: ${requestId}`, { requestId });
+  const next = { ...before, ...fields, updatedAt: new Date().toISOString() };
+  atomicWriteJson(file, next);
+  return readJson(file);
 }
 
 export function activeRevision({ repo, epicId, config }) {

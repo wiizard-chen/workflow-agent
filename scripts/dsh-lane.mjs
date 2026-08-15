@@ -24,6 +24,8 @@ import * as core from "../packages/dsh-workflow-tools/lib/core.js";
 import { sha256File, slug } from "../packages/dsh-workflow-tools/lib/fsutil.js";
 import { gitHead } from "../packages/dsh-workflow-tools/lib/git.js";
 import { ensureEpicWorktree, resolveExistingEpicWorktree } from "../packages/dsh-workflow-tools/lib/epic-worktree.js";
+import * as application from "../packages/dsh-workflow-tools/lib/application.js";
+import * as controller from "../packages/dsh-workflow-tools/lib/controller.js";
 import * as decision from "../packages/dsh-workflow-tools/lib/decision-record.js";
 import * as quiesce from "../packages/dsh-workflow-tools/lib/quiesce.js";
 import * as revision from "../packages/dsh-workflow-tools/lib/revision.js";
@@ -37,7 +39,7 @@ let [cmd, repo, epicId, ...rest] = args;
 
 const WORKTREE_COMMANDS = new Set([
   "init", "run", "integrate", "close", "verify", "finalize", "split-apply",
-  "review-task", "stop", "role-set", "role-list", "revise-request", "revise-quiesce", "revise-decision-write", "revise-review-write",
+  "review-task", "stop", "role-set", "role-list", "revise-request", "revise-quiesce", "revise-decision-write", "revise-review-write", "revise-materialize", "revise-controller-commit", "revise-no-change",
 ]);
 
 function requireLaneWorktree() {
@@ -118,6 +120,77 @@ if (cmd === "revise-review-write") {
   const result = JSON.parse(fs.readFileSync(file, "utf8"));
   const written = decision.writeReview({ repo, epicId, requestId, result, config: CONFIG });
   console.log(JSON.stringify({ ok: true, path: written.path, sha256: written.sha256 }, null, 2));
+  process.exit(0);
+}
+
+if (cmd === "revise-materialize") {
+  requireLaneWorktree();
+  const [requestId, file] = rest;
+  if (requestId === undefined || file === undefined) fail("revise-materialize <requestId> <plan.json>");
+  const plan = JSON.parse(fs.readFileSync(file, "utf8"));
+  const tx = revision.readTransaction({ repo, epicId, requestId, config: CONFIG });
+  if (tx.bundleSha256 === null || tx.bundleSha256 === undefined) fail("transaction 尚无 bundleSha256");
+  const report = application.materializeTaskDispositions({
+    repo,
+    epicId,
+    requestId,
+    bundleSha256: tx.bundleSha256,
+    dispositions: plan.dispositions,
+    generation: Number(plan.generation ?? 2),
+    config: CONFIG,
+  });
+  console.log(JSON.stringify({ ok: true, ...report }, null, 2));
+  process.exit(0);
+}
+
+if (cmd === "revise-controller-commit") {
+  requireLaneWorktree();
+  const [requestId, ...opts] = rest;
+  if (requestId === undefined) fail("revise-controller-commit <requestId> [--revision-number N --prd <path> --message <msg>]");
+  const opt = (name) => {
+    const i = opts.indexOf(name);
+    return i >= 0 && i + 1 < opts.length ? opts[i + 1] : undefined;
+  };
+  const tx = revision.readTransaction({ repo, epicId, requestId, config: CONFIG });
+  if (tx.state !== "approved") fail(`controller commit 只允许 approved,当前 ${tx.state}`);
+  const revisionNumber = Number(opt("--revision-number") ?? 2);
+  const prdPath = opt("--prd");
+  const message = opt("--message");
+  if (prdPath === undefined) fail("--prd <path> 必须提供(当前批准 PRD 文件)");
+  const prdSha256 = sha256File(prdPath);
+  if (prdSha256 === undefined) fail(`无法读取 PRD:${prdPath}`);
+  revision.transitionRevision({ repo, epicId, requestId, to: "applying", actor: "runner", reason: "controller commit start", config: CONFIG });
+  controller.writeCurrentRevisionPointer({
+    repo,
+    epicId,
+    requestId,
+    revisionNumber,
+    prdSha256,
+    bundleSha256: tx.bundleSha256,
+    config: CONFIG,
+  });
+  const commit = controller.createControllerCommit({ repo, epicId, requestId, message, config: CONFIG });
+  revision.transitionRevision({
+    repo,
+    epicId,
+    requestId,
+    to: "applied-awaiting-continue",
+    actor: "runner",
+    reason: `controller commit ${commit.commitSha}`,
+    fields: { controllerCommitSha: commit.commitSha },
+    config: CONFIG,
+  });
+  console.log(JSON.stringify({ ok: true, ...commit, state: "applied-awaiting-continue" }, null, 2));
+  process.exit(0);
+}
+
+if (cmd === "revise-no-change") {
+  requireLaneWorktree();
+  const [requestId, file] = rest;
+  if (requestId === undefined || file === undefined) fail("revise-no-change <requestId> <decision.json>");
+  const record = JSON.parse(fs.readFileSync(file, "utf8"));
+  const result = controller.completeNoChange({ repo, epicId, requestId, decisionRecord: record, config: CONFIG });
+  console.log(JSON.stringify({ ok: true, state: result.state, decision: result.decision }, null, 2));
   process.exit(0);
 }
 
