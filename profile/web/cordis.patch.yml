@@ -1,0 +1,19 @@
+# DSH-workflow stage 6 web profile(3080 workbench).
+#
+# Host-level patches only:
+# 1. Plain JSONL persistence under sessions-workflow so the shell / runner can
+#    tail live lane events incrementally(zstd cannot be tailed).
+# 2. Deep-link plugin: ?session=<id> -> localStorage selection before boot.
+#
+# Do NOT add @wiizard/dsh-workflow-tools here. wf_* tools belong exclusively
+# in the wf-lane agent preset(profile/web/agent-presets/wf-lane), so ordinary
+# web sessions stay unpolluted.
+
+- id: session-persistence-jsonl
+  config:
+    root: !!js dshHomePath('sessions-workflow')
+    compression: 'none'
+
+- insert:
+    - id: wf-lane-deeplink
+      name: '@wiizard/dsh-lane-web'

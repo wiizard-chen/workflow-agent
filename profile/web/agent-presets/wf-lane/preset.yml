@@ -1,0 +1,3 @@
+name: 研发 lane
+description: workflow-agent lane 会话:lane 经理 persona + wf_* 受控工具与 wf_dev/reviewer/final_reviewer/splitter 角色工具
+order: 50

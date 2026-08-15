@@ -1,0 +1,16 @@
+{
+  "name": "dsh-profile-web",
+  "private": true,
+  "dependencies": {
+    "@wiizard/dsh-lane-web": "file:./node_modules/@wiizard/dsh-lane-web",
+    "@wiizard/dsh-workflow-tools": "file:./node_modules/@wiizard/dsh-workflow-tools"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "@deepseek-ai/dsh-base",
+        "@deepseek-ai/dsh-web-app"
+      ]
+    }
+  }
+}

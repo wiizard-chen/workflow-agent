@@ -1,0 +1,10 @@
+{
+  "name": "@wiizard/dsh-lane-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "DSH web profile plugin for workflow-agent lane deep links (?session=<id> -> localStorage selection).",
+  "exports": {
+    ".": "./index.js"
+  }
+}
