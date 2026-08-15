@@ -94,6 +94,11 @@ export function update(repo, id, opts) {
   if (opts.description !== undefined) args.push("--description", opts.description);
   if (opts.addLabel) args.push("--add-label", opts.addLabel);
   if (opts.removeLabel) args.push("--remove-label", opts.removeLabel);
+  if (opts.setMetadata && typeof opts.setMetadata === "object") {
+    for (const [key, value] of Object.entries(opts.setMetadata)) {
+      args.push("--set-metadata", `${key}=${String(value)}`);
+    }
+  }
   requireOk(bdExec(repo, args), "update");
 }
 
