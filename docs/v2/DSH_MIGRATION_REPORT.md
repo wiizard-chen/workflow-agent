@@ -149,3 +149,31 @@ Herdr 0.8.0、pi TUI 主 session、fork 的 pane API 部分(pi 线退役后);for
 ---
 
 *本报告基于:workflow-agent 4 worktree、pi-subagents-wf-public-panes fork、DSH 0.1.0-rc.6 侦察(2 个子代理报告)、bead-me-up-scotty 壳实测、E17/E31/E40/E41 receipt。*
+
+---
+
+## 8. 架构决策修订(2026-08-14,Human 拍板)——3080 为工作台
+
+> **交接关键**:后续新会话从这里继续;权威记录在 bd epic `workflow-agent-c2b.38`。
+
+**最终形态**:3002 beads 壳 = **启动器 + 进度看板**(bd 投影;不做 agent 交互);3080 DSH web = **工作台**(人实时看 agent 操作、审批、对话);两者之间 = **DSH 插件桥**。
+
+**需要的两个插件面**:
+1. Lane launcher:壳按钮 → 3080 建 cwd=epic worktree 的会话(apiproxy 的 `/api/<method>` RPC,或自写插件注册 `POST /wf/launch` 端点,内部 `ctx.agents.create`,返回 3080 会话链接)。
+2. wf 工具 + 角色以 **agent preset(`wf-lane`)** 进 web profile:`dsh-agent-presets` + `CreateAgentOptions.meta.agentPreset` 按会话挂载;web profile 装 `@wiizard/dsh-workflow-tools`,lane 会话 preset 装配 wf_* 工具 + 经理 persona,普通会话不受污染。
+
+**砍掉**:web 终端 / cc-tui 方案(cc-tui 已装 `~/.dsh/profiles/cc-tui`,个人使用可保留)。
+**保留**:headless runner 承担确定性步骤(integrate/close/verify/finalize);cockpit 的两段式拆分/审查按钮/实时输出(明文 session root `~/.dsh/sessions-workflow/`)。
+
+**下一轮 SPIKE(bd workflow-agent-c2b.38.1-.5)**:
+1. 读 preset 格式(`dsh/config/agent-presets/**` 的 agent.cordis.yml)与 web profile 装配;
+2. 验证 apiproxy `session.create` RPC 信封 vs 自写 launcher 插件端点;
+3. 实现 web profile 挂插件 + `wf-lane` preset + launcher;壳加「在 3080 打开」按钮;
+4. 端到端:3002 点按钮 → 3080 开 lane 会话 → 实时审批 → bd 回流看板;
+5. E42 revision-prd DSH 版实现(方案见 §7 之 bd `workflow-agent-c2b.36` 定义;依赖 3080 审批面落地后排期)。
+
+**关键路径速查**(新会话快速定位):
+- 引擎仓库:`~/ghq/github.com/wiizard-chen/DSH-workflow`(分支 `wf/dsh-workflow`;插件 `packages/dsh-workflow-tools`;runner `scripts/dsh-lane.mjs`;profile `profile/workflow/` + `~/.dsh/profiles/workflow/`;项目级模板配置 `lane-config.json`)
+- 壳仓库:`~/ghq/github.com/wiizard-chen/bead-me-up-scotty`(lane API/弹窗;开发实例 3010,生产 3002 仍是上游原版待上线)
+- 模型:settings `~/.dsh/settings.yaml`(opencode-go/codex2api/zai + reasoningEfforts 支持表);凭证 `~/.dsh/.credentials.yaml`
+- receipts:本目录 `DSH_SPIKE0_PLAN/DSH_LANE_SKELETON_RECEIPT/DSH_ROLES_RECEIPT/DSH_LANE_RUNNER_RECEIPT/DSH_LANE_LIVE_RECEIPT` + `DSH_COCKPIT_API.md`
