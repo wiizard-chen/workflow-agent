@@ -88,6 +88,21 @@ node scripts/dsh-lane.mjs revise-recover <repo> <epicId>
 
 每个命令 = shell 按钮或 DSH approval 流程的一次确定性推进;runner 不包含模型。
 
+### 4.4 AI 对话阶段路由提示词
+
+`wf-lane` preset 的经理 persona 固定注入 deterministic revision routing 规则:
+
+1. 任何 revision 动作前先调用 `wf_revision_status`,严格按 `controllerState/nextAction` 选择工具。
+2. `requested/quiescing → wf_revision_quiesce`;quiesce-failed 必须停下展示证据。
+3. `awaiting-decision-record`:模型只能提案,只有人确认 Decision Record。
+4. `candidate-generating/candidate-reviewing/applying`:等待,只查询状态。
+5. `awaiting-approval → wf_revision_apply(exact bundleSha256)`;只有 DSH ApprovalPanel `allowed-once` 是批准。
+6. `application-failed`:报告 journal phase,走恢复命令,不盲目重试。
+7. `applied-awaiting-continue/cancelled-awaiting-continue`:不自动 continue,提示人执行 `/revise continue`。
+8. 禁止从 bash 直接跑 `scripts/dsh-lane.mjs`、raw git/bd 来推进 revision;必须用 `wf_revision_*` tools。
+
+这样 AI 看到的是“当前阶段 → 唯一合法工具”的确定性路由,而不是自由发挥。
+
 ## 5. 状态机
 
 沿用 c2b.36:

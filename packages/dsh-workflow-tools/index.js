@@ -14,6 +14,9 @@ import z from "@deepseek-ai/schemastery";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import * as bd from "./lib/bd.js";
 import * as core from "./lib/core.js";
+import * as decision from "./lib/decision-record.js";
+import * as quiesce from "./lib/quiesce.js";
+import * as revision from "./lib/revision.js";
 import { registerRoleRuntime } from "./lib/wf-role.js";
 
 const name = "wf-tools";
@@ -179,6 +182,110 @@ function apply(ctx, config = {}) {
     },
     output: { schema: okText, render: renderText },
     execute: (args) => guard(() => core.finalizeRun({ repo: args.repo, epicId: args.epic_id, config }).text),
+  }));
+
+  ctx.tools.register(defineTool({
+    name: "wf_revision_status",
+    description:
+      "只读查询当前 epic 的 PRD revision transaction:active request、revision state、controller state、next action。" +
+      "任何 revision 相关动作前必须先调用本工具,禁止根据记忆猜测阶段。",
+    parameters: {
+      repo: repoParam,
+      epic_id: epicParam,
+    },
+    output: { schema: okText, render: renderText },
+    execute: (args) => guard(() => JSON.stringify(revision.revisionStatus({ repo: args.repo, epicId: args.epic_id, config }), null, 2)),
+  }));
+
+  ctx.tools.register(defineTool({
+    name: "wf_revision_request",
+    description:
+      "结构化发起 PRD revision request。发现冻结 PRD 矛盾/错误假设/不合理验收时调用;" +
+      "每 epic 最多一个 active transaction,重复调用会 fail closed。",
+    parameters: {
+      repo: repoParam,
+      epic_id: epicParam,
+      reason: { type: "string", required: true, description: "为什么当前 PRD 需要 revision" },
+    },
+    output: { schema: okText, render: renderText },
+    execute: (args) => guard(() => {
+      const tx = revision.createRevisionRequest({ repo: args.repo, epicId: args.epic_id, reason: args.reason, config });
+      const next = revision.nextActionFor(tx);
+      return `revision request created: ${tx.requestId}\nstate: ${tx.state}\nnext: ${next.command} — ${next.summary}`;
+    }),
+  }));
+
+  ctx.tools.register(defineTool({
+    name: "wf_revision_quiesce",
+    description:
+      "执行有界 quiesce:关闭调度闸门、确认无存活 active run、把未集成脏改动捕获为 reference-only provisional patch;" +
+      "成功进入 awaiting-decision-record,失败进入 quiesce-failed。绝不 reset/clean/stash。",
+    parameters: {
+      repo: repoParam,
+      epic_id: epicParam,
+      request_id: { type: "string", required: true, description: "revision request id" },
+    },
+    output: { schema: okText, render: renderText },
+    execute: (args) => guard(async () => {
+      const tx = revision.readTransaction({ repo: args.repo, epicId: args.epic_id, requestId: args.request_id, config });
+      if (!["requested", "quiescing"].includes(tx.state)) {
+        throw new Error(`quiesce 只允许 requested/quiescing,当前 ${tx.state}`);
+      }
+      if (tx.state === "requested") {
+        revision.transitionRevision({ repo: args.repo, epicId: args.epic_id, requestId: args.request_id, to: "quiescing", actor: "lane-manager", reason: "quiesce start", config });
+      }
+      try {
+        const result = quiesce.runQuiesce({ repo: args.repo, epicId: args.epic_id, requestId: args.request_id, config });
+        revision.transitionRevision({ repo: args.repo, epicId: args.epic_id, requestId: args.request_id, to: "awaiting-decision-record", actor: "lane-manager", reason: "quiesce complete", config });
+        return `quiesce complete;dirty=${result.evidence.dirty};patches=${result.evidence.patches.length}\n${JSON.stringify(result.evidence, null, 2)}`;
+      } catch (error) {
+        try {
+          revision.transitionRevision({ repo: args.repo, epicId: args.epic_id, requestId: args.request_id, to: "quiesce-failed", actor: "lane-manager", reason: error instanceof Error ? error.message : String(error), config });
+        } catch (_e) { /* transition may already be settled */ }
+        throw error;
+      }
+    }),
+  }));
+
+  ctx.tools.register(defineTool({
+    name: "wf_revision_apply",
+    description:
+      "人工批准并应用 exact Revision Bundle。硬门:transaction 必须 awaiting-approval,bundle_sha256 必须与磁盘 candidate 一致;" +
+      "本工具通过 DSH ApprovalPanel 请求 human allowed-once,自然语言同意永远不会批准。",
+    parameters: {
+      repo: repoParam,
+      epic_id: epicParam,
+      request_id: { type: "string", required: true, description: "revision request id" },
+      bundle_sha256: { type: "string", required: true, description: "exact bundle sha256(以 wf_revision_status 显示的值为准)" },
+    },
+    output: { schema: okText, render: renderText },
+    execute: (args, exec) => guard(async () => {
+      const tx = revision.readTransaction({ repo: args.repo, epicId: args.epic_id, requestId: args.request_id, config });
+      if (tx.state !== "awaiting-approval") throw new Error(`apply 只允许 awaiting-approval,当前 ${tx.state}`);
+      if (tx.bundleSha256 !== args.bundle_sha256) {
+        throw new Error(`bundle sha 不匹配:expected=${tx.bundleSha256 ?? "null"},actual=${args.bundle_sha256}`);
+      }
+      const approval = ctx.get("approval");
+      if (!approval) throw new Error("approval service unavailable;fail closed");
+      const outcome = await approval.request({
+        agent: exec.agent,
+        toolName: "wf_revision_apply",
+        callId: exec.callId,
+        reason: `PRD revision bundle approval\nrequestId=${args.request_id}\nbundleSha256=${args.bundle_sha256}\nfrom/to/head 以 revision status 为准。`,
+        signal: exec.signal,
+      });
+      if (outcome !== "allowed-once") throw new Error(`approval outcome=${outcome}`);
+      const applied = revision.transitionRevision({
+        repo: args.repo,
+        epicId: args.epic_id,
+        requestId: args.request_id,
+        to: "approved",
+        actor: "human-approval-panel",
+        reason: `approved exact bundle ${args.bundle_sha256}`,
+        config,
+      });
+      return `PRD revision approved: ${applied.requestId}\nbundleSha256=${args.bundle_sha256}\nstate=${applied.state};deterministic application 由 runner 继续。`;
+    }),
   }));
 }
 

@@ -24,6 +24,9 @@ import * as core from "../packages/dsh-workflow-tools/lib/core.js";
 import { sha256File, slug } from "../packages/dsh-workflow-tools/lib/fsutil.js";
 import { gitHead } from "../packages/dsh-workflow-tools/lib/git.js";
 import { ensureEpicWorktree, resolveExistingEpicWorktree } from "../packages/dsh-workflow-tools/lib/epic-worktree.js";
+import * as decision from "../packages/dsh-workflow-tools/lib/decision-record.js";
+import * as quiesce from "../packages/dsh-workflow-tools/lib/quiesce.js";
+import * as revision from "../packages/dsh-workflow-tools/lib/revision.js";
 
 const DSH_BIN = process.env.DSH_BIN || "dsh";
 const DSH_PROFILE = process.env.DSH_PROFILE || "workflow";
@@ -34,7 +37,7 @@ let [cmd, repo, epicId, ...rest] = args;
 
 const WORKTREE_COMMANDS = new Set([
   "init", "run", "integrate", "close", "verify", "finalize", "split-apply",
-  "review-task", "stop", "role-set", "role-list",
+  "review-task", "stop", "role-set", "role-list", "revise-request", "revise-quiesce", "revise-decision-write", "revise-review-write",
 ]);
 
 function requireLaneWorktree() {
@@ -59,6 +62,62 @@ if (cmd === "worktree-ensure") {
 if (cmd === "worktree-resolve") {
   const wt = existingLaneWorktree();
   console.log(JSON.stringify(wt ? { ok: true, ...wt } : { ok: true, exists: false }, null, 2));
+  process.exit(0);
+}
+
+if (cmd === "revise-status") {
+  const wt = existingLaneWorktree();
+  const laneRepo = wt?.worktreePath ?? repo;
+  console.log(JSON.stringify(revision.revisionStatus({ repo: laneRepo, epicId, config: CONFIG }), null, 2));
+  process.exit(0);
+}
+
+if (cmd === "revise-request") {
+  requireLaneWorktree();
+  const reason = rest[0];
+  if (reason === undefined || reason === "") fail("revise-request <reason>");
+  const tx = revision.createRevisionRequest({ repo, epicId, reason, config: CONFIG });
+  console.log(JSON.stringify({ ok: true, requestId: tx.requestId, state: tx.state, nextAction: revision.nextActionFor(tx) }, null, 2));
+  process.exit(0);
+}
+
+if (cmd === "revise-quiesce") {
+  requireLaneWorktree();
+  const [requestId] = rest;
+  if (requestId === undefined || requestId === "") fail("revise-quiesce <requestId>");
+  const tx = revision.readTransaction({ repo, epicId, requestId, config: CONFIG });
+  if (["requested", "quiescing"].includes(tx.state) === false) fail(`quiesce 只允许 requested/quiescing,当前 ${tx.state}`);
+  if (tx.state === "requested") revision.transitionRevision({ repo, epicId, requestId, to: "quiescing", actor: "runner", reason: "quiesce start", config: CONFIG });
+  try {
+    const result = quiesce.runQuiesce({ repo, epicId, requestId, config: CONFIG });
+    revision.transitionRevision({ repo, epicId, requestId, to: "awaiting-decision-record", actor: "runner", reason: "quiesce complete", config: CONFIG });
+    console.log(JSON.stringify({ ok: true, evidence: result.evidence }, null, 2));
+  } catch (error) {
+    try {
+      revision.transitionRevision({ repo, epicId, requestId, to: "quiesce-failed", actor: "runner", reason: error instanceof Error ? error.message : String(error), config: CONFIG });
+    } catch (_e) { /* already settled */ }
+    fail(error instanceof Error ? error.message : String(error));
+  }
+  process.exit(0);
+}
+
+if (cmd === "revise-decision-write") {
+  requireLaneWorktree();
+  const [requestId, file] = rest;
+  if (requestId === undefined || file === undefined) fail("revise-decision-write <requestId> <decision.json>");
+  const record = JSON.parse(fs.readFileSync(file, "utf8"));
+  const written = decision.writeImmutableDecisionRecord({ repo, epicId, requestId, record, config: CONFIG });
+  console.log(JSON.stringify({ ok: true, path: written.path, sha256: written.sha256 }, null, 2));
+  process.exit(0);
+}
+
+if (cmd === "revise-review-write") {
+  requireLaneWorktree();
+  const [requestId, file] = rest;
+  if (requestId === undefined || file === undefined) fail("revise-review-write <requestId> <review.json>");
+  const result = JSON.parse(fs.readFileSync(file, "utf8"));
+  const written = decision.writeReview({ repo, epicId, requestId, result, config: CONFIG });
+  console.log(JSON.stringify({ ok: true, path: written.path, sha256: written.sha256 }, null, 2));
   process.exit(0);
 }
 

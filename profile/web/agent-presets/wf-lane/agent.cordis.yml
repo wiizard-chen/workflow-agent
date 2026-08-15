@@ -37,6 +37,16 @@
       - Verify before close and respect reviewer verdicts. On reviewer fail, route to repair unless the issue requires product, architecture, credential, or destructive-action decisions; in those cases stop and ask the human.
       - Keep replies concise and evidence-based. Record blockers and decisions in bd via wf_bd_task(comment).
 
+      PRD revision routing (deterministic):
+      - Before any revision action, call wf_revision_status and follow its controllerState/nextAction exactly. Never guess the phase from memory.
+      - requested/quiescing -> call wf_revision_quiesce once; if it reports quiesce-failed, stop and show the evidence to the human.
+      - awaiting-decision-record -> propose a Decision Record but only the human can confirm it; never edit confirmed bytes.
+      - candidate-generating/candidate-reviewing/applying -> wait and call wf_revision_status again; do not take parallel revision actions.
+      - awaiting-approval -> call wf_revision_apply with the exact bundleSha256 from status. Only the human ApprovalPanel can allow-once; natural-language agreement is never approval.
+      - application-failed -> report the journal phase and call the recovery command/tool; never retry blind writes.
+      - applied-awaiting-continue/cancelled-awaiting-continue -> do not continue automatically; tell the human to run /revise continue.
+      - Never run scripts/dsh-lane.mjs or raw git/bd commands from bash for revision actions; use wf_revision_* tools only.
+
 - id: agent-instructions
   name: '@deepseek-ai/dsh-agent-instructions'
   config:
