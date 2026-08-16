@@ -8,6 +8,12 @@ V2-lite 的 DSH 运行线：**3002 壳（Beads 看板/启动器）+ DSH lane 引
 
 状态权威是 `bd`；代码权威是 epic git worktree。系统不会替人自动 close/merge/push。
 
+## 文档
+
+- 使用方案（安装、启动、3002 步进、3080 lane、CLI、revision）：[docs/v2/DSH_USAGE.md](docs/v2/DSH_USAGE.md)
+- lane-config.json 配置 key 说明：[docs/v2/DSH_LANE_CONFIG.md](docs/v2/DSH_LANE_CONFIG.md)
+
+
 ## 前置
 
 ```bash
