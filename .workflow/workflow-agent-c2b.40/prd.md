@@ -1,6 +1,6 @@
 # c2b.40 — V2-lite-DSH 纯净仓库：删除与 V2-lite 无关代码
 
-> **Status:** DRAFT —— 待 Human Governor 审批。批准前不执行任何删除。
+> **Status:** APPROVED & EXECUTED —— cleanup commits 已完成，门禁全绿；Beads epic 保持 `in_progress`，等待 Human 显式 close。
 > **Beads task:** `workflow-agent-c2b-40`（type=epic，parent=`workflow-agent-c2b`，line=`v2-lite-DSH`；本版 bd 不接受点号显式 ID，故用连字符）
 > **Branch:** `v2-lite-DSH`（本 epic 只允许落在这个分支；清理基线 = `f7b90ff`，其中 3002 merge 基线 = `a057cb6`）
 > **工具体检:** `bash scripts/v2lite-dsh-requirements.sh`（已随本 PRD 落地）
